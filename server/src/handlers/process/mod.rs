@@ -7,16 +7,22 @@
 //! shared by both: process-group signalling, signal name parsing, and the
 //! connection-teardown cleanup pass.
 
+mod persist;
 mod pipe;
 mod pty;
 mod push;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use persist::PERSIST_PROCESSES;
+pub use persist::{flush_attached, has_persistent_work, reattach, sweep_delivered_exits};
 pub(crate) use pipe::{ChildError, ChildSpec, run_child};
 pub use pipe::{close_stdin, kill, run, signal_pid, start, write};
 pub use pty::{close_pty, kill_pty, resize_pty, start_pty, write_pty};
-pub use push::{init_notification_writer, start_output_push};
+pub use push::{
+    attach_notification_writer, detach_notification_writer, init_notification_writer,
+    start_output_push,
+};
 
 use crate::protocol::RpcError;
 use nix::sys::signal::Signal;
@@ -367,11 +373,15 @@ fn dup_cloexec<Fd: AsFd>(fd: Fd) -> Result<OwnedFd, std::io::Error> {
 }
 
 /// Stop and reap managed children after the transport is gone.
+///
+/// A persistent server keeps pipe processes and their output pushes running
+/// for the next client; only PTYs end with the connection.
 pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
+    let persist = persist::enabled();
     // The notification transport is already gone.  Stop output consumers before
     // terminating children so no detached task retains stream or descriptor state.
     let mut pushes = Vec::new();
-    {
+    if !persist {
         let mut processes = get_process_map().lock().await;
         for managed in processes.values_mut() {
             managed.terminating = true;
@@ -387,7 +397,9 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
     }
     futures::future::join_all(pushes.into_iter().map(stop_output_push)).await;
 
-    let pipe_pids: Vec<(u32, u32)> = {
+    let pipe_pids: Vec<(u32, u32)> = if persist {
+        Vec::new()
+    } else {
         let processes = get_process_map().lock().await;
         processes
             .iter()

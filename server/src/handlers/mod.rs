@@ -37,6 +37,14 @@ pub async fn dispatch(request: Request) -> Response {
 /// Work that must follow RESPONSE to METHOD on the wire: a started process
 /// only begins pushing notifications after its PID has been announced.
 pub async fn after_response(method: &str, response: &Response) {
+    if response.error.is_some() {
+        return;
+    }
+    match method {
+        "process.reattach" => process::flush_attached().await,
+        "daemon.shutdown" => crate::daemon::request_shutdown(),
+        _ => {}
+    }
     if matches!(method, "process.start" | "process.start_pty")
         && let Some(pid) = response
             .result
@@ -220,6 +228,8 @@ async fn route(method: String, params: Value) -> HandlerResult {
         "process.write" => process::write(params).await,
         "process.close_stdin" => process::close_stdin(params).await,
         "process.kill" => process::kill(params).await,
+        "process.reattach" => process::reattach(params).await,
+        "daemon.shutdown" => crate::daemon::shutdown_handler().await,
         "process.signal" => process::signal_pid(params).await,
 
         // PTY (pseudo-terminal) process operations

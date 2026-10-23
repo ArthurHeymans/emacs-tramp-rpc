@@ -11,6 +11,7 @@
 //! Uses tokio for async concurrent request processing - multiple requests
 //! can be processed in parallel while waiting on I/O.
 
+mod daemon;
 mod handlers;
 mod output;
 mod protocol;
@@ -81,9 +82,10 @@ struct CleanupBarrier {
     continue_cleanup: tokio::sync::Notify,
 }
 
-/// Shared handle to the stdout writer, used by both response writing
-/// and the watcher's notification sending.
-pub type WriterHandle = Arc<FrameWriter<BufWriter<tokio::io::Stdout>>>;
+/// Shared handle to the output writer, used by both response writing
+/// and the watcher's notification sending.  The inner type is boxed so
+/// that daemon mode can substitute a `UnixStream` write-half for stdout.
+pub type WriterHandle = Arc<FrameWriter<BufWriter<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>>;
 
 async fn read_frames<R>(
     mut stdin: R,
@@ -193,6 +195,8 @@ fn task_class(method: &str) -> TaskClass {
         | "process.kill"
         | "process.signal"
         | "process.close_stdin"
+        | "process.reattach"
+        | "daemon.shutdown"
         | "process.kill_pty"
         | "process.close_pty" => TaskClass::Control,
         // Pipe and PTY writes can remain blocked until the program reads input.
@@ -310,7 +314,7 @@ fn spawn_request<W>(
     });
 }
 
-async fn run_connection<R, W>(
+pub(crate) async fn run_connection<R, W>(
     reader: R,
     writer: Arc<FrameWriter<W>>,
     #[cfg(test)] cleanup_barrier: Option<Arc<CleanupBarrier>>,
@@ -622,16 +626,25 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn run_server() -> std::process::ExitCode {
-    let stdout: WriterHandle = Arc::new(FrameWriter::new(BufWriter::new(tokio::io::stdout())));
+    // NOTE: Do NOT use eprintln! here or anywhere in the server -- SSH forwards
+    // the remote process's stderr over the same pipe to Emacs, where it gets
+    // mixed with the binary msgpack protocol on stdout and corrupts framing.
+    // Only the daemon writes diagnostics, to its own log file.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(exit) = daemon::run_mode(&args).await {
+        return exit;
+    }
+
+    // Normal stdio mode.
+    let stdout: WriterHandle = Arc::new(FrameWriter::new(BufWriter::new(
+        Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    )));
     handlers::process::init_notification_writer(Arc::clone(&stdout));
 
     // Initialize the filesystem watcher for cache invalidation notifications.
     // If this fails (e.g. inotify not available), we continue without watching
     // but record the state so `system.info` reports actual availability
     // instead of just the compiled backend kind.
-    // NOTE: Do NOT use eprintln! here or anywhere in the server -- SSH forwards
-    // the remote process's stderr over the same pipe to Emacs, where it gets
-    // mixed with the binary msgpack protocol on stdout and corrupts framing.
     match watcher::WatchManager::new(Arc::clone(&stdout)) {
         Ok(manager) => watcher::init(manager),
         Err(_) => watcher::set_unavailable(),

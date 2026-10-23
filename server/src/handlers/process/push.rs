@@ -8,20 +8,43 @@ use crate::protocol::{Notification, RpcError, exit_fields};
 use rmpv::Value;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::persist::{self, OutputLog};
 use super::pipe::{get_process_map, read_output, terminate_pipe_process};
 use super::pty::{get_pty_process_map, read_pty_now, terminate_pty_process, wait_for_pty_readable};
 
 const PUSH_READ_MAX_BYTES: usize = 65_536;
 const PUSH_READ_TIMEOUT_MS: u64 = 200;
 const PUSH_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+/// Upper bound on a persistent push waiting for its output log to drain.
+/// Space is normally signalled; this only bounds a missed wake-up.
+const LOG_SPACE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const _: () = assert!(PUSH_READ_MAX_BYTES <= 64 * 1024);
 const _: () = assert!(PUSH_READ_MAX_BYTES < crate::MAX_FRAME_SIZE);
 
-static PROCESS_NOTIFICATION_WRITER: OnceLock<WriterHandle> = OnceLock::new();
+/// The client connection notifications go to, and its generation.
+///
+/// The stdio server has exactly one connection.  The daemon replaces it on
+/// every client takeover; the generation lets persistent output logs tell the
+/// current client from the one that started their process.
+struct NotificationTarget {
+    writer: Option<WriterHandle>,
+    generation: u64,
+}
+
+static NOTIFICATION_TARGET: StdMutex<NotificationTarget> = StdMutex::new(NotificationTarget {
+    writer: None,
+    generation: 0,
+});
+
+fn target() -> std::sync::MutexGuard<'static, NotificationTarget> {
+    NOTIFICATION_TARGET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub(super) struct OutputPush {
     stop: Arc<AtomicBool>,
@@ -35,15 +58,41 @@ pub(super) async fn stop_output_push(push: OutputPush) {
     let _ = push.task.await;
 }
 
-pub fn init_notification_writer(writer: WriterHandle) {
-    let _ = PROCESS_NOTIFICATION_WRITER.set(writer);
+/// Route notifications to WRITER as a new connection generation.
+/// Returns the generation.
+pub fn attach_notification_writer(writer: WriterHandle) -> u64 {
+    let mut target = target();
+    target.generation += 1;
+    target.writer = Some(writer);
+    target.generation
 }
 
-pub(super) async fn send_process_notification(method: &str, params: Value) -> Result<(), RpcError> {
-    let writer = PROCESS_NOTIFICATION_WRITER
-        .get()
-        .cloned()
-        .ok_or_else(|| RpcError::internal_error("Process notification writer not initialized"))?;
+/// Stop routing notifications until the next connection attaches.
+pub fn detach_notification_writer() {
+    target().writer = None;
+}
+
+pub fn init_notification_writer(writer: WriterHandle) {
+    attach_notification_writer(writer);
+}
+
+pub(super) fn current_writer() -> Option<(WriterHandle, u64)> {
+    let target = target();
+    target
+        .writer
+        .as_ref()
+        .map(|writer| (Arc::clone(writer), target.generation))
+}
+
+pub(super) fn current_generation() -> u64 {
+    target().generation
+}
+
+pub(super) async fn write_notification(
+    writer: &WriterHandle,
+    method: &str,
+    params: Value,
+) -> Result<(), RpcError> {
     let notification = Notification::new(method, params);
     let bytes = rmp_serde::to_vec_named(&notification)
         .map_err(|e| RpcError::internal_error(format!("Failed to encode notification: {e}")))?;
@@ -53,12 +102,41 @@ pub(super) async fn send_process_notification(method: &str, params: Value) -> Re
         .map_err(|e| RpcError::internal_error(format!("Failed to write notification: {e}")))
 }
 
+pub(super) async fn send_process_notification(method: &str, params: Value) -> Result<(), RpcError> {
+    let (writer, _) = current_writer()
+        .ok_or_else(|| RpcError::internal_error("Process notification writer not attached"))?;
+    write_notification(&writer, method, params).await
+}
+
+pub(super) fn exit_params(pid: u32, status: Option<ExitStatus>) -> Value {
+    let mut pairs = vec![(Value::String("pid".into()), Value::from(pid))];
+    pairs.extend(exit_fields(status));
+    Value::Map(pairs)
+}
+
 /// Send the terminal `process.exit` notification for PID.
 /// STATUS is `None` when the remote status is unknown.
 pub(super) async fn send_exit_notification(pid: u32, status: Option<ExitStatus>) {
-    let mut pairs = vec![(Value::String("pid".into()), Value::from(pid))];
-    pairs.extend(exit_fields(status));
-    let _ = send_process_notification("process.exit", Value::Map(pairs)).await;
+    crate::daemon::daemon_log!(
+        "process.exit: pid={pid} code={:?}",
+        status.and_then(|s| s.code())
+    );
+    let _ = send_process_notification("process.exit", exit_params(pid, status)).await;
+}
+
+pub(super) fn output_params(pid: u32, stdout: Vec<u8>, stderr: Vec<u8>) -> Value {
+    let bytes_or_nil = |data: Vec<u8>| {
+        if data.is_empty() {
+            Value::Nil
+        } else {
+            Value::Binary(data)
+        }
+    };
+    msgpack_map! {
+        "pid" => pid,
+        "stdout" => bytes_or_nil(stdout),
+        "stderr" => bytes_or_nil(stderr)
+    }
 }
 
 /// EOF need not mean child exit: it can close its output and keep running.
@@ -73,43 +151,40 @@ async fn wait_for_idle_push(stop: &AtomicBool, wake: &Notify) -> bool {
     }
 }
 
+/// Terminate PID after its output could not be read.  The client treats the
+/// resulting exit as final, so the child must not outlive it.
+async fn abandon_unreadable_pipe(pid: u32) -> Option<ExitStatus> {
+    crate::daemon::daemon_log!("process output error: pid={pid}, terminating");
+    let shared = get_process_map()
+        .lock()
+        .await
+        .get(&pid)
+        .map(|managed| Arc::clone(&managed.shared_exit_status));
+    let _ = terminate_pipe_process(pid, libc::SIGKILL, false).await;
+    get_process_map().lock().await.remove(&pid);
+    shared.and_then(|status| *status.lock().expect("shared exit status"))
+}
+
 fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHandle<()> {
+    if let Some(log) = persist::log_for(pid) {
+        return tokio::spawn(persistent_pipe_push(pid, log, stop, wake));
+    }
     // A pipe read is deliberately allowed to finish after stop is requested:
     // cancelling it after it consumed bytes could lose output.
     tokio::spawn(async move {
         while !stop.load(Ordering::Acquire) {
             let Ok(result) = read_output(pid, PUSH_READ_MAX_BYTES, PUSH_READ_TIMEOUT_MS).await
             else {
-                // The client treats the exit as final, so the child must not
-                // outlive it.
-                let shared = get_process_map()
-                    .lock()
-                    .await
-                    .get(&pid)
-                    .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pipe_process(pid, libc::SIGKILL, false).await;
-                get_process_map().lock().await.remove(&pid);
-                let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
+                let status = abandon_unreadable_pipe(pid).await;
                 send_exit_notification(pid, status).await;
                 break;
             };
 
             let idle = result.stdout.is_empty() && result.stderr.is_empty();
             if !idle {
-                let bytes_or_nil = |data: Vec<u8>| {
-                    if data.is_empty() {
-                        Value::Nil
-                    } else {
-                        Value::Binary(data)
-                    }
-                };
                 let _ = send_process_notification(
                     "process.output",
-                    msgpack_map! {
-                        "pid" => pid,
-                        "stdout" => bytes_or_nil(result.stdout),
-                        "stderr" => bytes_or_nil(result.stderr)
-                    },
+                    output_params(pid, result.stdout, result.stderr),
                 )
                 .await;
                 tokio::task::yield_now().await;
@@ -124,6 +199,60 @@ fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHa
             }
         }
     })
+}
+
+/// Drain PID into its output log and deliver the log to the attached client.
+///
+/// Unlike the per-connection push this keeps reading while no client is
+/// attached, so the child is not blocked on a full pipe during a short
+/// disconnect.  Once the log holds its cap of undelivered output, reading
+/// pauses and the child sees ordinary pipe backpressure instead of losing data.
+async fn persistent_pipe_push(
+    pid: u32,
+    log: Arc<OutputLog>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        if !log.has_space() {
+            tokio::select! {
+                _ = log.space.notified() => {}
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(LOG_SPACE_WAIT) => {}
+            }
+            continue;
+        }
+        let result = match read_output(pid, PUSH_READ_MAX_BYTES, PUSH_READ_TIMEOUT_MS).await {
+            Ok(result) => result,
+            Err(_) => {
+                let status = abandon_unreadable_pipe(pid).await;
+                log.finish(status);
+                persist::flush(pid, &log).await;
+                break;
+            }
+        };
+        let idle = result.stdout.is_empty() && result.stderr.is_empty();
+        if !idle {
+            log.push(result.stdout, result.stderr);
+        }
+        if result.exited {
+            crate::daemon::daemon_log!(
+                "process.exit: pid={pid} code={:?}",
+                result.exit.and_then(|s| s.code())
+            );
+            log.finish(result.exit);
+        }
+        persist::flush(pid, &log).await;
+        if result.exited {
+            break;
+        }
+        if idle && !wait_for_idle_push(&stop, &wake).await {
+            break;
+        }
+        if !idle {
+            tokio::task::yield_now().await;
+        }
+    }
 }
 
 fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHandle<()> {

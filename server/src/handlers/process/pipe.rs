@@ -28,6 +28,7 @@ use super::super::HandlerResult;
 use super::super::system::expand_tilde;
 #[cfg(test)]
 use super::MAX_PROCESS_READ_BYTES;
+use super::persist;
 use super::push::{OutputPush, new_pipe_push, send_exit_notification, stop_output_push};
 #[cfg(target_vendor = "apple")]
 use super::set_fd_cloexec;
@@ -582,6 +583,8 @@ pub async fn start(params: Value) -> HandlerResult {
     // The registry now owns termination and reaping.  There are no await points
     // between insertion and disarming, so cancellation cannot strand the child.
     process_group.disarm();
+    persist::register(pid);
+    crate::daemon::daemon_log!("process.start: pid={pid} cmd={}", params.cmd);
 
     Ok(msgpack_map! {
         "pid" => pid
@@ -1111,6 +1114,28 @@ pub(super) async fn terminate_pipe_process(
     Ok(true)
 }
 
+/// Terminate PID and drop it without reporting its exit: no client holds a
+/// handle to it any more.
+pub(super) async fn discard_pipe_process(pid: u32) {
+    let push = get_process_map()
+        .lock()
+        .await
+        .get_mut(&pid)
+        .and_then(|managed| {
+            managed.terminating = true;
+            managed.output_push.take()
+        });
+    if let Some(push) = push {
+        stop_output_push(push).await;
+    }
+    if terminate_pipe_process(pid, libc::SIGTERM, true)
+        .await
+        .is_ok()
+    {
+        get_process_map().lock().await.remove(&pid);
+    }
+}
+
 /// Kill an async process and reap its direct child.
 pub async fn kill(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
@@ -1166,6 +1191,7 @@ pub async fn kill(params: Value) -> HandlerResult {
     // SIGKILL removed the entry, so no push task can report this exit.  Also
     // report it when the push had not started yet.
     if signal == libc::SIGKILL {
+        persist::forget(params.pid);
         let status = shared_exit_status
             .as_ref()
             .and_then(|status| *status.lock().expect("shared pipe exit status lock"))
