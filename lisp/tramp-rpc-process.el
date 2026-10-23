@@ -572,7 +572,8 @@ already delivered."
     (when-let* ((seq (alist-get 'seq params))
                 ((integerp seq)))
       (puthash local-process (plist-put info :last-seq seq)
-               tramp-rpc--async-processes))
+               tramp-rpc--async-processes)
+      (tramp-rpc--persist-note-received local-process seq nil))
     (let ((stdout (when-let* ((value (alist-get 'stdout params)))
                     (tramp-rpc--binary-bytes value)))
           (stderr (when-let* ((value (alist-get 'stderr params)))
@@ -1707,6 +1708,64 @@ disconnect."
       (puthash local-process (plist-put info :connection-process transport)
                tramp-rpc--async-processes))))
 
+(defconst tramp-rpc--persist-ack-delay 0.5
+  "Seconds to batch output acknowledgements before sending them.")
+
+(defvar tramp-rpc--persist-acks (make-hash-table :test 'eq)
+  "Acknowledgements to send, per persistent transport process.
+Each value maps a remote PID to (SEQ . EXITED).")
+
+(defvar tramp-rpc--persist-ack-timer nil
+  "Timer sending `tramp-rpc--persist-acks', or nil.")
+
+(defun tramp-rpc--persist-note-received (local-process seq exited)
+  "Record that relay LOCAL-PROCESS received output SEQ, or its exit if EXITED.
+The daemon keeps output until it is acknowledged: bytes it wrote into a
+connection that then died are replayed on reattach instead of lost."
+  (when-let* ((info (gethash local-process tramp-rpc--async-processes))
+              (transport (plist-get info :connection-process))
+              ((tramp-rpc--persistent-transport-p transport))
+              (pid (plist-get info :pid)))
+    (let* ((acks (or (gethash transport tramp-rpc--persist-acks)
+                     (puthash transport (make-hash-table)
+                              tramp-rpc--persist-acks)))
+           (entry (or (gethash pid acks)
+                      (puthash pid (cons 0 nil) acks))))
+      (when seq
+        (setcar entry (max seq (car entry))))
+      (when exited
+        (setcdr entry t)))
+    (unless tramp-rpc--persist-ack-timer
+      (setq tramp-rpc--persist-ack-timer
+            (run-at-time tramp-rpc--persist-ack-delay nil
+                         #'tramp-rpc--persist-send-acks)))))
+
+(defun tramp-rpc--persist-send-acks ()
+  "Send batched acknowledgements to their transports that are still live.
+Acknowledgements for a dead transport are dropped: the next reattach
+reports the same sequences."
+  (let ((pending tramp-rpc--persist-acks))
+    (setq tramp-rpc--persist-ack-timer nil
+          tramp-rpc--persist-acks (make-hash-table :test 'eq))
+    (maphash
+     (lambda (transport acks)
+       (when-let* (((process-live-p transport))
+                   ((not (tramp-rpc--transport-dead-p transport)))
+                   (conn (tramp-rpc--process-connection transport)))
+         (let (entries)
+           (maphash (lambda (pid entry)
+                      (push (append `((pid . ,pid) (seq . ,(car entry)))
+                                    (when (cdr entry) '((exit . t))))
+                            entries))
+                    acks)
+           (condition-case err
+               (tramp-rpc--call-async (tramp-rpc-connection-vec conn)
+                                      "process.ack"
+                                      `((processes . ,(vconcat entries)))
+                                      #'ignore conn)
+             (error (tramp-rpc--debug "process.ack failed: %S" err))))))
+     pending)))
+
 (defun tramp-rpc--suspended-relays (vec)
   "Return the live suspended pipe relays of VEC's connection."
   (let ((key (tramp-rpc--connection-key vec))
@@ -1743,14 +1802,10 @@ request fails the relays stay suspended and reconnection is retried."
                  (result (tramp-rpc--call vec "process.reattach"
                                           `((processes . ,(vconcat entries)))
                                           connection))
-                 (missing (append (alist-get 'missing result) nil))
-                 (lost (append (alist-get 'lost result) nil)))
+                 (missing (append (alist-get 'missing result) nil)))
             (tramp-rpc--persist-cancel-reconnect vec)
             (dolist (relay relays)
               (let ((pid (process-get relay :tramp-rpc-pid)))
-                (when (memql pid lost)
-                  (message "tramp-rpc: Some output of %s was lost while disconnected"
-                           (process-name relay)))
                 (when (memql pid missing)
                   (message "tramp-rpc: %s ended while disconnected; its exit status is unknown"
                            (process-name relay))
@@ -1915,6 +1970,9 @@ Removes handlers and cleans up async processes."
   (maphash (lambda (_key state)
              (tramp-rpc--persist-cancel-reconnect (plist-get state :vec)))
            tramp-rpc--persist-reconnects)
+  (when tramp-rpc--persist-ack-timer
+    (cancel-timer tramp-rpc--persist-ack-timer)
+    (setq tramp-rpc--persist-ack-timer nil))
   ;; Clean up all async processes.  Without a VEC nothing is suspended.
   (tramp-rpc--cleanup-async-processes)
   ;; Clean up PTY processes.
@@ -1937,6 +1995,7 @@ Removes handlers and cleans up async processes."
            (tramp-rpc--queue-pty-delivery
             local-process nil (alist-get 'exit_code params) t
             (alist-get 'signal params))
+         (tramp-rpc--persist-note-received local-process nil t)
          (tramp-rpc--queue-process-exit
           local-process (alist-get 'exit_code params)
           (alist-get 'signal params)))))))

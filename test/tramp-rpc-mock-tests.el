@@ -9520,7 +9520,7 @@ PERSISTENT marks it as talking to a daemon."
                                           :connection-process)
                                new))
                    (push (list method params connection) calls)
-                   '((missing . []) (lost . [])))))
+                   '((missing . [])))))
         (tramp-rpc--reattach-persisted-processes vec conn))
       (should (equal calls
                      `(("process.reattach"
@@ -9540,7 +9540,7 @@ PERSISTENT marks it as talking to a daemon."
       (cl-letf (((symbol-function 'tramp-rpc--call)
                  (lambda (_vec _method p _connection)
                    (setq params p)
-                   '((missing . []) (lost . [])))))
+                   '((missing . [])))))
         (tramp-rpc--reattach-persisted-processes vec conn))
       (should (equal params '((processes . []))))
       (process-put new :tramp-rpc-persistent nil)
@@ -9559,7 +9559,7 @@ PERSISTENT marks it as talking to a daemon."
       (tramp-rpc-mock-test--track-relay relay vec 7 nil)
       (process-put relay :tramp-rpc-suspended t)
       (cl-letf (((symbol-function 'tramp-rpc--call)
-                 (lambda (&rest _) '((missing . [7]) (lost . []))))
+                 (lambda (&rest _) '((missing . [7]))))
                 ((symbol-function 'tramp-rpc--schedule-process-timer) #'ignore)
                 ((symbol-function 'message) #'ignore))
         (tramp-rpc--reattach-persisted-processes vec conn))
@@ -9711,6 +9711,92 @@ PERSISTENT marks it as talking to a daemon."
         (tramp-rpc--cleanup-connection-generation
          transport vec "explicit disconnect\n" :explicit-disconnect t))
       (should (equal methods '("daemon.shutdown"))))))
+
+;; Output acknowledgements
+
+(ert-deftest tramp-rpc-mock-test-persist-acks-are-batched ()
+  "Received output and exits are acknowledged in one batched request."
+  (let* ((vec (tramp-dissect-file-name "/rpc:ack-host:/tmp/"))
+         (transport (make-pipe-process :name "tramp-rpc-ack-transport" :noquery t))
+         (relay (make-pipe-process :name "tramp-rpc-ack-relay" :noquery t))
+         (conn (tramp-rpc--make-connection :process transport :vec vec))
+         (tramp-rpc--async-processes (make-hash-table :test 'eq))
+         (tramp-rpc--persist-acks (make-hash-table :test 'eq))
+         (tramp-rpc--persist-ack-timer nil)
+         calls)
+    (unwind-protect
+        (progn
+          (process-put transport :tramp-rpc-persistent t)
+          (tramp-rpc--attach-connection conn)
+          (puthash relay (list :vec vec :pid 4 :connection-process transport)
+                   tramp-rpc--async-processes)
+          (cl-letf (((symbol-function 'tramp-rpc--call-async)
+                     (lambda (_vec method params _callback &optional connection)
+                       (push (list method params connection) calls))))
+            (tramp-rpc--persist-note-received relay 3 nil)
+            (tramp-rpc--persist-note-received relay 5 nil)
+            (tramp-rpc--persist-note-received relay nil t)
+            (should (timerp tramp-rpc--persist-ack-timer))
+            (cancel-timer tramp-rpc--persist-ack-timer)
+            (tramp-rpc--persist-send-acks))
+          (should (equal calls
+                         `(("process.ack"
+                            ((processes . [((pid . 4) (seq . 5) (exit . t))]))
+                            ,conn))))
+          (should-not tramp-rpc--persist-ack-timer))
+      (when (timerp tramp-rpc--persist-ack-timer)
+        (cancel-timer tramp-rpc--persist-ack-timer))
+      (dolist (process (list relay transport))
+        (delete-process process)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-no-acks-for-suspended-or-plain ()
+  "Nothing is acknowledged without a live persistent transport."
+  (let* ((vec (tramp-dissect-file-name "/rpc:ack-host:/tmp/"))
+         (plain (make-pipe-process :name "tramp-rpc-ack-plain" :noquery t))
+         (suspended (make-pipe-process :name "tramp-rpc-ack-suspended" :noquery t))
+         (direct (make-pipe-process :name "tramp-rpc-ack-direct" :noquery t))
+         (tramp-rpc--async-processes (make-hash-table :test 'eq))
+         (tramp-rpc--persist-acks (make-hash-table :test 'eq))
+         (tramp-rpc--persist-ack-timer nil))
+    (unwind-protect
+        (progn
+          (puthash suspended (list :vec vec :pid 1 :connection-process nil)
+                   tramp-rpc--async-processes)
+          (puthash direct (list :vec vec :pid 2 :connection-process plain)
+                   tramp-rpc--async-processes)
+          (tramp-rpc--persist-note-received suspended 1 t)
+          (tramp-rpc--persist-note-received direct 1 t)
+          (should (zerop (hash-table-count tramp-rpc--persist-acks)))
+          (should-not tramp-rpc--persist-ack-timer))
+      (dolist (process (list plain suspended direct))
+        (delete-process process)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-acks-skip-dead-transport ()
+  "Acknowledgements for a transport that died meanwhile are dropped."
+  (let* ((vec (tramp-dissect-file-name "/rpc:ack-host:/tmp/"))
+         (transport (make-pipe-process :name "tramp-rpc-ack-dead" :noquery t))
+         (relay (make-pipe-process :name "tramp-rpc-ack-dead-relay" :noquery t))
+         (conn (tramp-rpc--make-connection :process transport :vec vec))
+         (tramp-rpc--async-processes (make-hash-table :test 'eq))
+         (tramp-rpc--persist-acks (make-hash-table :test 'eq))
+         (tramp-rpc--persist-ack-timer nil)
+         calls)
+    (unwind-protect
+        (progn
+          (process-put transport :tramp-rpc-persistent t)
+          (tramp-rpc--attach-connection conn)
+          (puthash relay (list :vec vec :pid 4 :connection-process transport)
+                   tramp-rpc--async-processes)
+          (tramp-rpc--persist-note-received relay 2 nil)
+          (cancel-timer tramp-rpc--persist-ack-timer)
+          (setf (tramp-rpc-connection-transport-dead conn) t)
+          (cl-letf (((symbol-function 'tramp-rpc--call-async)
+                     (lambda (&rest args) (push args calls))))
+            (tramp-rpc--persist-send-acks))
+          (should-not calls)
+          (should (zerop (hash-table-count tramp-rpc--persist-acks))))
+      (dolist (process (list relay transport))
+        (delete-process process)))))
 
 (provide 'tramp-rpc-mock-tests)
 ;;; tramp-rpc-mock-tests.el ends here

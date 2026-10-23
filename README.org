@@ -309,6 +309,7 @@ The dispatcher exposes these public methods:
 | Process | ~process.kill~ | Signal a managed process. |
 | Process | ~process.signal~ | Signal a positive OS PID permitted by the server's credentials. |
 | Process | ~process.reattach~ | Resume output of processes from an earlier connection (daemon only). |
+| Process | ~process.ack~ | Acknowledge received pipe output and exits so the daemon can release them (daemon only). |
 | PTY | ~process.start_pty~ | Start a pseudo-terminal process; its output is pushed. |
 | PTY | ~process.write_pty~ | Write pseudo-terminal input. |
 | PTY | ~process.resize_pty~ | Resize a pseudo-terminal. |
@@ -333,8 +334,9 @@ The server also pushes notifications, which carry no request id:
   process (PTY output arrives as =stdout=), and =process.exit= its
   =exit_code= plus the terminating =signal=, if any.  A process only
   starts pushing after its start response has been written.  A daemon
-  numbers pipe output with =seq= so a reconnecting client can resume
-  after the last chunk it received.
+  numbers pipe output with =seq= and keeps it until the client
+  acknowledges it with =process.ack=, so a reconnecting client resumes
+  after the last chunk it actually received.
 
 * Binary Deployment
 
@@ -526,9 +528,11 @@ The server then runs as a daemon on the remote host, one per Emacs session
 and host, reached through a small proxy that SSH starts.  When the SSH
 session dies unexpectedly:
 
-- Remote pipe processes keep running.  Their output is buffered by the
-  daemon; once 8 MiB is undelivered the daemon stops reading and the
-  process sees ordinary pipe backpressure, so no output is dropped.
+- Remote pipe processes keep running.  The daemon buffers their output,
+  including output it had already sent into the dying connection, until
+  Emacs confirms receipt; once 16 MiB of a process's output is pending the
+  daemon stops reading and the process sees ordinary pipe backpressure, so
+  no output is dropped.
 - The local process objects stay alive in a suspended state.  Their
   buffers, filters, and sentinels are untouched.
 - tramp-rpc probes the host in the background (see
