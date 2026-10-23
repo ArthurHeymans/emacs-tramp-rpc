@@ -9798,5 +9798,81 @@ PERSISTENT marks it as talking to a daemon."
       (dolist (process (list relay transport))
         (delete-process process)))))
 
+;; Reconnecting after a network blip
+
+(ert-deftest tramp-rpc-mock-test-transport-loss-keeps-host-identity ()
+  "Losing a transport keeps home and system.info; explicit cleanup drops them."
+  (dolist (case '((:transport-death . t) (:timeout . t) (:protocol-error . t)
+                  (:explicit-disconnect . nil)))
+    (ert-info ((format "reason %S" (car case)))
+      (let* ((vec (tramp-dissect-file-name "/rpc:thinckley@identity-host:/tmp/"))
+             (transport (make-pipe-process :name "tramp-rpc-identity" :noquery t))
+             (conn (tramp-rpc--make-connection :process transport :vec vec))
+             (tramp-rpc--connections (make-hash-table :test 'equal)))
+        (unwind-protect
+            (progn
+              (puthash (tramp-rpc--connection-key vec) conn tramp-rpc--connections)
+              (tramp-rpc--attach-connection conn)
+              (tramp-rpc--cache-system-info
+               vec '((uid . 1000) (gid . 100) (home . "/home/thinckley") (os . "linux")))
+              (tramp-rpc--set-route-connection-property vec "tramp-rpc-login-path" "/bin")
+              (tramp-rpc--claim-connection-generation transport vec "gone\n" (car case))
+              (should-not (tramp-rpc--get-connection vec))
+              (should (equal (and (tramp-get-connection-property vec "~" nil) t)
+                             (cdr case)))
+              (should (equal (and (tramp-rpc--cached-system-info vec) t) (cdr case)))
+              (should (equal (and (tramp-get-connection-property vec "~thinckley" nil) t)
+                             (cdr case)))
+              (should-not (tramp-rpc--get-route-connection-property
+                           vec "tramp-rpc-login-path" nil)))
+          (delete-process transport)
+          (tramp-flush-connection-properties vec))))))
+
+(ert-deftest tramp-rpc-mock-test-controlmaster-wait-has-a-working-deadline ()
+  "The ControlMaster wait gives up on its own; ssh output pushes it back."
+  (let* ((buffer (generate-new-buffer " *tramp-rpc-cm-deadline*"))
+         (proc (make-pipe-process :name "tramp-rpc-cm-deadline" :buffer buffer
+                                  :noquery t))
+         (tramp-rpc--controlmaster-socket-path
+          (make-temp-name (expand-file-name "trpc-no-socket-" temporary-file-directory)))
+         (tramp-rpc--controlmaster-output-size nil)
+         (tramp-rpc--controlmaster-deadline nil))
+    (unwind-protect
+        (progn
+          ;; First pass: arms the deadline and waits briefly, no spin.
+          (let ((start (float-time)))
+            (should-not (catch 'tramp-action
+                          (tramp-rpc--action-controlmaster-established proc nil)))
+            (should (>= (- (float-time) start) 0.04)))
+          (should (> tramp-rpc--controlmaster-deadline (+ (float-time) 50)))
+          ;; Quiet past the deadline: give up.
+          (setq tramp-rpc--controlmaster-deadline (- (float-time) 1))
+          (should (eq (catch 'tramp-action
+                        (tramp-rpc--action-controlmaster-established proc nil))
+                      'timeout))
+          ;; Output (a prompt being answered) pushes the deadline back.
+          (setq tramp-rpc--controlmaster-deadline (- (float-time) 1))
+          (with-current-buffer buffer (insert "Password: "))
+          (should-not (catch 'tramp-action
+                        (tramp-rpc--action-controlmaster-established proc nil)))
+          ;; The socket appearing still wins.
+          (with-temp-file tramp-rpc--controlmaster-socket-path)
+          (should (eq (catch 'tramp-action
+                        (tramp-rpc--action-controlmaster-established proc nil))
+                      'ok)))
+      (delete-process proc)
+      (kill-buffer buffer)
+      (ignore-errors (delete-file tramp-rpc--controlmaster-socket-path)))))
+
+(ert-deftest tramp-rpc-mock-test-ssh-attempts-are-bounded ()
+  "Every SSH connection tramp-rpc starts carries a connect timeout."
+  (let ((tramp-rpc-ssh-options nil))
+    (should (member "ConnectTimeout=10" (tramp-rpc--ssh-option-args))))
+  (let ((tramp-rpc-ssh-options '("ConnectTimeout=30")))
+    ;; SSH uses the first value: the user's wins.
+    (let ((args (tramp-rpc--ssh-option-args)))
+      (should (< (cl-position "ConnectTimeout=30" args :test #'equal)
+                 (cl-position "ConnectTimeout=10" args :test #'equal))))))
+
 (provide 'tramp-rpc-mock-tests)
 ;;; tramp-rpc-mock-tests.el ends here

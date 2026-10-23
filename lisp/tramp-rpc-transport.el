@@ -160,16 +160,20 @@ Note: The following options are always passed by default:
   - `tramp-rpc--default-ssh-options'
 
 SSH uses the first value given for an option, so these options override
-the keepalive defaults, e.g. \"ServerAliveInterval=0\" disables them."
+the defaults, e.g. \"ServerAliveInterval=0\" disables keepalives and
+\"ConnectTimeout=30\" waits longer for a slow host."
   :type '(repeat string)
   :group 'tramp-rpc)
 
 (defconst tramp-rpc--default-ssh-options
-  '("ServerAliveInterval=30" "ServerAliveCountMax=3")
+  '("ServerAliveInterval=30" "ServerAliveCountMax=3" "ConnectTimeout=10")
   "SSH options passed after `tramp-rpc-ssh-options'.
 Server-pushed process notifications generate no traffic while remote
 processes are idle, so keepalives stop firewalls and NAT routers from
-silently discarding the connection, and detect a dead connection.")
+silently discarding the connection, and detect a dead connection.
+ConnectTimeout bounds the TCP connect and the SSH handshake: right after
+a network change, packets to the host can vanish without an error, and
+an unbounded connection attempt would block Emacs until it is quit.")
 
 (defun tramp-rpc--ssh-option-args ()
   "Return the -o arguments for user and default SSH options."
@@ -475,6 +479,9 @@ Otherwise clear all entries."
 (defvar tramp-rpc--login-shell-cache (make-hash-table :test 'equal)
   "Cache of remote login shell keyed by connection-key.")
 
+(defconst tramp-rpc--system-info-property "tramp-rpc-system-info"
+  "TRAMP connection property storing the cached system.info response.")
+
 (defconst tramp-rpc--generic-route-connection-properties
   '("uname" "uid-integer" "uid-string" "gid-integer" "gid-string" "~")
   "Generic TRAMP properties populated by tramp-rpc that depend on the route.
@@ -554,13 +561,17 @@ ARGS contains the remaining arguments of the advised TRAMP property function."
     (tramp-flush-connection-property
      vec (tramp-rpc--route-property-name vec property))))
 
-(defun tramp-rpc--flush-owned-route-connection-properties (vec)
-  "Flush every route-dependent connection property owned for VEC."
-  (dolist (property (append tramp-rpc--owned-route-connection-properties
-                            tramp-rpc--generic-route-connection-properties
-                            (when-let* ((user (tramp-file-name-user vec)))
-                              (unless (string-empty-p user)
-                                (list (concat "~" user))))))
+(defun tramp-rpc--flush-owned-route-connection-properties (vec &optional keep-host-identity)
+  "Flush every route-dependent connection property owned for VEC.
+With KEEP-HOST-IDENTITY, keep system.info and the properties it seeds."
+  (dolist (property (if keep-host-identity
+                        (remove tramp-rpc--system-info-property
+                                tramp-rpc--owned-route-connection-properties)
+                      (append tramp-rpc--owned-route-connection-properties
+                              tramp-rpc--generic-route-connection-properties
+                              (when-let* ((user (tramp-file-name-user vec)))
+                                (unless (string-empty-p user)
+                                  (list (concat "~" user)))))))
     (tramp-rpc--flush-route-connection-property vec property)))
 
 (defun tramp-rpc--environment-with (env key value)
@@ -765,15 +776,18 @@ STDERR-BUFFER receives the transport's standard error output."
     (puthash (tramp-rpc--connection-key vec) connection
              tramp-rpc--connections)))
 
-(defun tramp-rpc--remove-connection (vec &optional process)
+(defun tramp-rpc--remove-connection (vec &optional process keep-host-identity)
   "Remove VEC's connection, optionally only when PROCESS is current.
-Also clears the executable, variable `exec-path', and login-shell caches."
+Also clears the executable, variable `exec-path', and login-shell caches.
+With KEEP-HOST-IDENTITY, system.info and what it seeds (home directory,
+uid, gid, uname) stay cached, so `expand-file-name' on ~ paths keeps
+working without a connection while the transport is replaced."
   (let* ((key (tramp-rpc--connection-key vec))
          (current (gethash key tramp-rpc--connections)))
     (when (and current
                (or (null process) (eq process (tramp-rpc-connection-process current))))
       (remhash key tramp-rpc--connections)
-      (tramp-rpc--flush-owned-route-connection-properties vec)
+      (tramp-rpc--flush-owned-route-connection-properties vec keep-host-identity)
       (remhash key tramp-rpc--exec-path-cache)
       (remhash key tramp-rpc--login-shell-cache))))
 
@@ -853,7 +867,9 @@ REASON describes why the process ended."
         (when current-p
           (tramp-rpc--clear-direnv-cache vec)
           (run-hook-with-args 'tramp-rpc-connection-invalidate-functions vec)
-          (tramp-rpc--remove-connection vec process))
+          (tramp-rpc--remove-connection
+           vec process
+           (memq reason '(:transport-death :timeout :protocol-error))))
         conn))))
 
 (defun tramp-rpc--finish-connection-generation-cleanup
@@ -1011,6 +1027,17 @@ Creates the directory from `tramp-rpc-controlmaster-path' if needed."
   "Dynamically bound socket path during ControlMaster establishment.
 Used by `tramp-rpc--action-controlmaster-established'.")
 
+(defconst tramp-rpc--controlmaster-idle-timeout 60
+  "Seconds a ControlMaster attempt may go without output or progress.")
+
+(defvar tramp-rpc--controlmaster-deadline nil
+  "Time at which the current ControlMaster attempt is abandoned.
+Pushed back whenever ssh prints something, so time spent answering a
+password or host-key prompt does not count.")
+
+(defvar tramp-rpc--controlmaster-output-size nil
+  "Size of the ControlMaster process buffer when it was last checked.")
+
 (defvar tramp-rpc--controlmaster-socket-grace-retries 50
   "Number of checks for a late ControlMaster socket after ssh exits.")
 
@@ -1025,17 +1052,34 @@ PROC is the process being handled.
 With ControlPersist, the ssh parent exits as soon as it forks the
 persistent master into the background, and the socket can become visible a
 few milliseconds after that exit.  Give a dead process a short grace period
-for the socket to appear before declaring the attempt dead."
+for the socket to appear before declaring the attempt dead.
+
+`tramp-process-actions' polls without a timeout, so Emacs never runs
+timers inside it and its own TIMEOUT argument cannot fire.  This action
+runs on every pass of that loop; it enforces the deadline itself and waits
+briefly for output, without running timers, instead of spinning."
+  (let ((size (buffer-size (process-buffer proc))))
+    (unless (eql size tramp-rpc--controlmaster-output-size)
+      (setq tramp-rpc--controlmaster-output-size size
+            tramp-rpc--controlmaster-deadline
+            (+ (float-time) tramp-rpc--controlmaster-idle-timeout))))
   (cond
    ((file-exists-p tramp-rpc--controlmaster-socket-path)
     (throw 'tramp-action 'ok))
+   ((and (process-live-p proc)
+         (> (float-time) tramp-rpc--controlmaster-deadline))
+    (throw 'tramp-action 'timeout))
    ((not (process-live-p proc))
     (while (tramp-accept-process-output proc))
     (dotimes (_ tramp-rpc--controlmaster-socket-grace-retries)
       (when (file-exists-p tramp-rpc--controlmaster-socket-path)
         (throw 'tramp-action 'ok))
       (sleep-for tramp-rpc--controlmaster-socket-grace-delay))
-    (throw 'tramp-action 'process-died))))
+    (throw 'tramp-action 'process-died))
+   (t
+    ;; An integer JUST-THIS-ONE keeps timers from running mid-connection.
+    (accept-process-output proc 0.05 nil 1)
+    nil)))
 
 (defconst tramp-rpc--controlmaster-actions
   '((tramp-password-prompt-regexp tramp-action-password)
@@ -1225,7 +1269,9 @@ Returns non-nil on success."
             ;; Use upstream tramp-process-actions for password/host-key
             ;; handling.  The custom action checks for the ControlMaster
             ;; socket appearing.
-            (let ((tramp-rpc--controlmaster-socket-path socket-path))
+            (let ((tramp-rpc--controlmaster-socket-path socket-path)
+                  (tramp-rpc--controlmaster-output-size nil)
+                  (tramp-rpc--controlmaster-deadline nil))
               (tramp-process-actions process vec nil
                                      tramp-rpc--controlmaster-actions 60))
             ;; tramp-process-actions throws on failure; reaching here means
@@ -2538,9 +2584,6 @@ Signals when VEC cannot be reached."
 ;; ============================================================================
 ;; system.info
 ;; ============================================================================
-
-(defconst tramp-rpc--system-info-property "tramp-rpc-system-info"
-  "TRAMP connection property storing the cached system.info response.")
 
 (defcustom tramp-rpc-watcher-unavailable-ttl 30
   "TTL cap in seconds for caches when push notifications are unavailable.
