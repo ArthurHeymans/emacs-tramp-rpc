@@ -15,7 +15,7 @@ mod push;
 mod tests;
 
 pub(crate) use persist::PERSIST_PROCESSES;
-pub use persist::{flush_attached, has_persistent_work, reattach, sweep_delivered_exits};
+pub use persist::{flush_attached, has_live_processes, has_state, reattach, sweep_delivered_exits};
 pub(crate) use pipe::{ChildError, ChildSpec, run_child};
 pub use pipe::{close_stdin, kill, run, signal_pid, start, write};
 pub use pty::{close_pty, kill_pty, resize_pty, start_pty, write_pty};

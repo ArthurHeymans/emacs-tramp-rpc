@@ -244,7 +244,9 @@ pub(super) fn forget(pid: u32) {
     logs().remove(&pid);
 }
 
-pub(crate) fn has_state() -> bool {
+/// True while any output log exists, including exit records of finished
+/// processes not yet delivered.
+pub fn has_state() -> bool {
     !logs().is_empty()
 }
 
@@ -383,9 +385,9 @@ pub async fn reattach(params: Value) -> HandlerResult {
     })
 }
 
-/// True while any pipe process or undelivered exit record exists.
-pub async fn has_persistent_work() -> bool {
-    has_state() || !get_process_map().lock().await.is_empty()
+/// True while any managed pipe process is running.
+pub async fn has_live_processes() -> bool {
+    !get_process_map().lock().await.is_empty()
 }
 
 #[cfg(test)]

@@ -45,12 +45,14 @@ use tokio::time::Instant;
 use crate::handlers::HandlerResult;
 use crate::handlers::process::{
     PERSIST_PROCESSES, attach_notification_writer, cleanup_managed_processes,
-    detach_notification_writer, has_persistent_work, sweep_delivered_exits,
+    detach_notification_writer, has_live_processes, has_state, sweep_delivered_exits,
 };
 use crate::protocol::RpcError;
 
 /// Default idle timeout while pipe processes are alive.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Idle timeout when only exit records of finished processes remain.
+const IDLE_WITH_EXIT_RECORDS: Duration = Duration::from_secs(24 * 3600);
 /// Idle timeout once nothing is left to preserve.
 const IDLE_WITHOUT_PROCESSES: Duration = Duration::from_secs(10 * 60);
 /// Bound on a replaced connection's teardown before it is aborted.
@@ -125,10 +127,15 @@ pub(crate) use daemon_log;
 
 // --- Shutdown request -------------------------------------------------------
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN: Notify = Notify::const_new();
 
-/// Wake the daemon loop to terminate managed processes and exit.
+/// Make the daemon loop terminate managed processes and exit.
+///
+/// The flag survives a wake-up lost to a concurrent loop event, such as the
+/// requesting client disconnecting right after the response.
 pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
     SHUTDOWN.notify_one();
 }
 
@@ -317,6 +324,20 @@ fn truncate_large_log(session_id: &str) {
     }
 }
 
+/// How long to wait for a client, given CONFIGURED for running processes.
+/// Finished processes only wait to report their exit; nothing at all leaves
+/// nothing to wait for.
+async fn idle_timeout(configured: Duration) -> Duration {
+    let timeout = if has_live_processes().await {
+        configured
+    } else if has_state() {
+        IDLE_WITH_EXIT_RECORDS
+    } else {
+        IDLE_WITHOUT_PROCESSES
+    };
+    timeout.min(configured)
+}
+
 async fn run_daemon(options: Options) -> ExitCode {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -385,12 +406,10 @@ async fn run_daemon(options: Options) -> ExitCode {
     let mut idle_since = Instant::now();
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     let reason = loop {
-        let idle_deadline = idle_since
-            + if has_persistent_work().await {
-                options.idle_timeout
-            } else {
-                IDLE_WITHOUT_PROCESSES.min(options.idle_timeout)
-            };
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            break "shutdown requested";
+        }
+        let idle_deadline = idle_since + idle_timeout(options.idle_timeout).await;
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -415,12 +434,7 @@ async fn run_daemon(options: Options) -> ExitCode {
             () = tokio::time::sleep_until(idle_deadline), if session.is_none() => {
                 // The deadline was computed before the sleep; re-evaluate
                 // in case a process exited or started meanwhile.
-                let timeout = if has_persistent_work().await {
-                    options.idle_timeout
-                } else {
-                    IDLE_WITHOUT_PROCESSES.min(options.idle_timeout)
-                };
-                if idle_since.elapsed() >= timeout {
+                if idle_since.elapsed() >= idle_timeout(options.idle_timeout).await {
                     break "idle timeout";
                 }
             }
