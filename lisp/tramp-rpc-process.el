@@ -561,8 +561,18 @@ and claimed by `tramp-rpc--register-managed-process'."
     match))
 
 (defun tramp-rpc--handle-process-output-notification (local-process params)
-  "Queue output PARAMS for pipe relay LOCAL-PROCESS."
-  (when-let* ((info (gethash local-process tramp-rpc--async-processes)))
+  "Queue output PARAMS for pipe relay LOCAL-PROCESS.
+A persistent server numbers output with `seq'; the last one received is the
+point where a reattach resumes, and anything at or before it is a replay
+already delivered."
+  (when-let* ((info (gethash local-process tramp-rpc--async-processes))
+              ((or (not (integerp (alist-get 'seq params)))
+                   (> (alist-get 'seq params)
+                      (or (plist-get info :last-seq) 0)))))
+    (when-let* ((seq (alist-get 'seq params))
+                ((integerp seq)))
+      (puthash local-process (plist-put info :last-seq seq)
+               tramp-rpc--async-processes))
     (let ((stdout (when-let* ((value (alist-get 'stdout params)))
                     (tramp-rpc--binary-bytes value)))
           (stderr (when-let* ((value (alist-get 'stderr params)))
@@ -688,10 +698,13 @@ EVENT is the process event string."
       ;; A relay killed or deleted locally never sees the remote exit,
       ;; which otherwise removes the queue.
       (tramp-rpc--forget-write-queue proc info)
+      ;; A suspended relay has no transport; the daemon terminates the
+      ;; process at the next reattach, which no longer lists it.
       (let ((kill-remote
              (not (or (process-get proc :tramp-rpc-exited)
                       (process-get proc :tramp-rpc-remote-exited)
                       (process-get proc :tramp-rpc-transport-cleanup)
+                      (process-get proc :tramp-rpc-suspended)
                       (tramp-rpc--transport-dead-p connection)))))
         ;; Mark the relay terminal before waiting for the remote kill, so a
         ;; sentinel call nested in that wait does not kill it again.
@@ -1609,32 +1622,259 @@ generation has been detached from global connection lookup."
 (defun tramp-rpc--cleanup-async-processes (&optional vec connection-process remote-cleanup)
   "Clean up async processes for VEC and CONNECTION-PROCESS.
 When REMOTE-CLEANUP is non-nil, request remote process termination while the
-transport is live."
+transport is live.  When a persistent transport died unexpectedly, live
+relays are suspended instead: their remote processes keep running and are
+reattached by the next connection."
   (when (and remote-cleanup vec connection-process
              (process-live-p connection-process))
     (when-let* ((connection (tramp-rpc--get-connection vec)))
       (when (eq connection-process (tramp-rpc-connection-process connection))
         (tramp-rpc--terminate-async-processes vec connection-process connection))))
-  (maphash
-   (lambda (local-process info)
-     (when (and (or (null vec)
-                    (equal (tramp-rpc--connection-key (plist-get info :vec))
-                           (tramp-rpc--connection-key vec)))
-                (or (null connection-process)
-                    (eq (plist-get info :connection-process)
-                        connection-process)))
-       (tramp-rpc--cancel-process-timers tramp-rpc--async-processes local-process)
-       (when-let* ((stderr-process (plist-get info :stderr-process)))
-         (when (process-live-p stderr-process)
-           (tramp-rpc--best-effort (delete-process stderr-process))))
-       ;; Keep tracking while delete-process dispatches the wrapped sentinel.
-       (process-put local-process :tramp-rpc-transport-cleanup t)
-       (process-put local-process :tramp-rpc-transport-dead t)
-       (when (process-live-p local-process)
-         (delete-process local-process))
-       (remhash local-process tramp-rpc--async-processes)))
-   tramp-rpc--async-processes)
+  (let ((suspend (and vec (tramp-rpc--suspend-on-loss-p connection-process)))
+        suspended)
+    (maphash
+     (lambda (local-process info)
+       (when (and (or (null vec)
+                      (equal (tramp-rpc--connection-key (plist-get info :vec))
+                             (tramp-rpc--connection-key vec)))
+                  (or (null connection-process)
+                      (eq (plist-get info :connection-process)
+                          connection-process)))
+         (if (and suspend (process-live-p local-process))
+             (progn
+               (tramp-rpc--suspend-relay local-process info)
+               (setq suspended t))
+           (tramp-rpc--teardown-async-relay local-process info))))
+     tramp-rpc--async-processes)
+    (when suspended
+      (tramp-rpc--persist-schedule-reconnect vec)))
   (tramp-rpc--cleanup-process-write-queues vec connection-process))
+
+(defun tramp-rpc--teardown-async-relay (local-process info)
+  "Delete pipe relay LOCAL-PROCESS with tracking INFO after transport loss."
+  (tramp-rpc--cancel-process-timers tramp-rpc--async-processes local-process)
+  (when-let* ((stderr-process (plist-get info :stderr-process)))
+    (when (process-live-p stderr-process)
+      (tramp-rpc--best-effort (delete-process stderr-process))))
+  ;; Keep tracking while delete-process dispatches the wrapped sentinel.
+  (process-put local-process :tramp-rpc-transport-cleanup t)
+  (process-put local-process :tramp-rpc-transport-dead t)
+  (when (process-live-p local-process)
+    (delete-process local-process))
+  (remhash local-process tramp-rpc--async-processes))
+
+;; ============================================================================
+;; Persistent processes
+;; ============================================================================
+
+;; With `tramp-rpc-persist-processes' the server is a daemon that keeps pipe
+;; processes running when the transport dies unexpectedly.  Their relays are
+;; then suspended: the local process objects, buffers, stderr relays and
+;; queued output stay as they are, only the transport link is cleared.  Every
+;; new persistent connection sends one `process.reattach' listing all
+;; suspended relays with the last output sequence each received; the daemon
+;; resumes delivery after it and terminates processes it no longer hears
+;; about, such as those whose relay was deleted while suspended.
+
+(defvar tramp-rpc--persist-reconnects (make-hash-table :test 'equal)
+  "Automatic reconnection state per connection key.
+Value is a plist with :vec, :attempt, :timer and :probe.")
+
+(defun tramp-rpc--suspend-on-loss-p (connection-process)
+  "Non-nil when relays of CONNECTION-PROCESS are suspended, not deleted.
+That is the case when a persistent transport died without an explicit
+disconnect."
+  (and (tramp-rpc--persistent-transport-p connection-process)
+       (when-let* ((conn (tramp-rpc--process-connection connection-process)))
+         (memq (tramp-rpc-connection-cleanup-reason conn)
+               '(:transport-death :timeout :protocol-error)))))
+
+(defun tramp-rpc--suspend-relay (local-process info)
+  "Detach pipe relay LOCAL-PROCESS with tracking INFO from its dead transport."
+  (process-put local-process :tramp-rpc-suspended t)
+  (process-put local-process :tramp-rpc-write-queue-key nil)
+  (puthash local-process (plist-put info :connection-process nil)
+           tramp-rpc--async-processes))
+
+(defun tramp-rpc--attach-relay (local-process connection)
+  "Route suspended pipe relay LOCAL-PROCESS through CONNECTION."
+  (let ((transport (tramp-rpc-connection-process connection)))
+    (process-put local-process :tramp-rpc-suspended nil)
+    (process-put local-process :tramp-rpc-connection connection)
+    (process-put local-process :tramp-rpc-connection-process transport)
+    (process-put local-process :tramp-rpc-write-queue-key nil)
+    (when-let* ((info (gethash local-process tramp-rpc--async-processes)))
+      (puthash local-process (plist-put info :connection-process transport)
+               tramp-rpc--async-processes))))
+
+(defun tramp-rpc--suspended-relays (vec)
+  "Return the live suspended pipe relays of VEC's connection."
+  (let ((key (tramp-rpc--connection-key vec))
+        relays)
+    (maphash
+     (lambda (local-process info)
+       (when (and (process-get local-process :tramp-rpc-suspended)
+                  (process-live-p local-process)
+                  (equal (tramp-rpc--connection-key (plist-get info :vec)) key))
+         (push local-process relays)))
+     tramp-rpc--async-processes)
+    relays))
+
+(defun tramp-rpc--reattach-persisted-processes (vec connection)
+  "Reconcile the daemon behind new CONNECTION with VEC's suspended relays.
+Run from `tramp-rpc-connection-established-functions'.  Relays whose
+process the daemon no longer knows get an unknown exit status.  When the
+request fails the relays stay suspended and reconnection is retried."
+  (when (tramp-rpc--persistent-transport-p
+         (tramp-rpc-connection-process connection))
+    (let ((relays (tramp-rpc--suspended-relays vec)))
+      ;; Replayed output follows the response; route it to the relays first.
+      (dolist (relay relays)
+        (tramp-rpc--attach-relay relay connection))
+      (condition-case err
+          (let* ((entries
+                  (mapcar (lambda (relay)
+                            `((pid . ,(process-get relay :tramp-rpc-pid))
+                              (since . ,(or (plist-get
+                                             (gethash relay tramp-rpc--async-processes)
+                                             :last-seq)
+                                            0))))
+                          relays))
+                 (result (tramp-rpc--call vec "process.reattach"
+                                          `((processes . ,(vconcat entries)))
+                                          connection))
+                 (missing (append (alist-get 'missing result) nil))
+                 (lost (append (alist-get 'lost result) nil)))
+            (tramp-rpc--persist-cancel-reconnect vec)
+            (dolist (relay relays)
+              (let ((pid (process-get relay :tramp-rpc-pid)))
+                (when (memql pid lost)
+                  (message "tramp-rpc: Some output of %s was lost while disconnected"
+                           (process-name relay)))
+                (when (memql pid missing)
+                  (message "tramp-rpc: %s ended while disconnected; its exit status is unknown"
+                           (process-name relay))
+                  (tramp-rpc--queue-process-exit relay nil)))))
+        ((error quit)
+         (dolist (relay relays)
+           (when-let* ((info (gethash relay tramp-rpc--async-processes)))
+             (tramp-rpc--suspend-relay relay info)))
+         (when relays
+           (tramp-rpc--persist-schedule-reconnect vec))
+         (signal (car err) (cdr err)))))))
+
+(defun tramp-rpc--persist-reconcile (vec)
+  "Connect to VEC and reattach its suspended relays.
+A new connection reattaches through its established hook; a live one whose
+earlier reattach failed is retried directly."
+  (let ((connection (catch 'non-essential
+                      (let ((non-essential nil))
+                        (tramp-rpc--ensure-connection vec)))))
+    (when (and (tramp-rpc-connection-p connection)
+               (tramp-rpc--suspended-relays vec))
+      (tramp-rpc--reattach-persisted-processes vec connection))))
+
+(defun tramp-rpc--persist-resume (process)
+  "Make sure pipe relay PROCESS is attached before using its connection.
+Reconnects when PROCESS is suspended and signals `remote-file-error' when
+that is not possible."
+  (when (process-get process :tramp-rpc-suspended)
+    (let ((vec (process-get process :tramp-rpc-vec)))
+      (condition-case err
+          (tramp-rpc--persist-reconcile vec)
+        (error (tramp-rpc--debug "resume of %s failed: %S" process err)))
+      (when (process-get process :tramp-rpc-suspended)
+        (signal 'remote-file-error
+                (list (format "Process %s is suspended: connection to %s is lost"
+                              (process-name process)
+                              (tramp-file-name-host vec))))))))
+
+(defun tramp-rpc--discard-suspended-processes (vec)
+  "Delete VEC's suspended pipe relays for an explicit cleanup.
+Their remote processes cannot be reached now; the daemon terminates them
+when Emacs next connects to the host, or after its idle timeout."
+  (tramp-rpc--persist-cancel-reconnect vec)
+  (dolist (relay (tramp-rpc--suspended-relays vec))
+    (when-let* ((info (gethash relay tramp-rpc--async-processes)))
+      (tramp-rpc--teardown-async-relay relay info))))
+
+(defun tramp-rpc--persist-cancel-reconnect (vec)
+  "Stop automatic reconnection for VEC."
+  (let ((key (tramp-rpc--connection-key vec)))
+    (when-let* ((state (gethash key tramp-rpc--persist-reconnects)))
+      (when-let* ((timer (plist-get state :timer)))
+        (cancel-timer timer))
+      (when-let* ((probe (plist-get state :probe)))
+        (set-process-sentinel probe #'ignore)
+        (when (process-live-p probe)
+          (delete-process probe)))
+      (remhash key tramp-rpc--persist-reconnects))))
+
+(defun tramp-rpc--persist-schedule-reconnect (vec &optional attempt)
+  "Try to reconnect VEC after the delay for ATTEMPT (zero-based).
+Does nothing when an attempt is already pending."
+  (let* ((key (tramp-rpc--connection-key vec))
+         (state (gethash key tramp-rpc--persist-reconnects)))
+    (unless (or (plist-get state :timer) (plist-get state :probe))
+      (let* ((attempt (or attempt 0))
+             (delays (or tramp-rpc-persist-reconnect-delays '(30)))
+             (delay (nth (min attempt (1- (length delays))) delays)))
+        (puthash key
+                 (list :vec vec :attempt attempt
+                       :timer (run-at-time delay nil
+                                           #'tramp-rpc--persist-reconnect-tick
+                                           key))
+                 tramp-rpc--persist-reconnects)))))
+
+(defun tramp-rpc--persist-reconnect-tick (key)
+  "Run one automatic reconnection attempt for connection KEY.
+A background SSH probe runs first, so an unreachable host never blocks
+Emacs; the blocking reconnect starts only once the host answers."
+  (when-let* ((state (gethash key tramp-rpc--persist-reconnects))
+              (vec (plist-get state :vec)))
+    (let ((attempt (plist-get state :attempt)))
+      (remhash key tramp-rpc--persist-reconnects)
+      (cond
+       ((null (tramp-rpc--suspended-relays vec)))
+       ((when-let* ((conn (tramp-rpc--get-connection vec)))
+          (process-live-p (tramp-rpc-connection-process conn)))
+        (condition-case err
+            (tramp-rpc--persist-reconcile vec)
+          (error
+           (tramp-rpc--debug "reattach to %s failed: %S" key err)
+           (tramp-rpc--persist-schedule-reconnect vec (1+ attempt)))))
+       (t
+        (let ((probe
+               (make-process
+                :name (format " *tramp-rpc-probe %s*" (tramp-file-name-host vec))
+                :command (tramp-rpc--ssh-probe-command vec)
+                :connection-type 'pipe
+                :noquery t
+                :sentinel
+                (lambda (process _event)
+                  (unless (process-live-p process)
+                    (tramp-rpc--persist-probe-finished
+                     vec attempt (eq (process-exit-status process) 0)))))))
+          (puthash key (list :vec vec :attempt attempt :probe probe)
+                   tramp-rpc--persist-reconnects)))))))
+
+(defun tramp-rpc--persist-probe-finished (vec attempt reachable)
+  "Continue automatic reconnection of VEC after probe ATTEMPT.
+REACHABLE is non-nil when the host answered."
+  (let ((key (tramp-rpc--connection-key vec)))
+    (remhash key tramp-rpc--persist-reconnects)
+    (if (not reachable)
+        (tramp-rpc--persist-schedule-reconnect vec (1+ attempt))
+      ;; Leave the sentinel before running the blocking reconnect.
+      (run-at-time
+       0 nil
+       (lambda ()
+         (condition-case err
+             (tramp-rpc--persist-reconcile vec)
+           (error
+            (tramp-rpc--debug "reconnect to %s failed: %S" key err)))
+         (when (tramp-rpc--suspended-relays vec)
+           (tramp-rpc--persist-schedule-reconnect vec (1+ attempt))))))))
 
 ;; Install optional terminal emulator handlers after their packages load.
 (defun tramp-rpc-process-install-optional-handlers ()
@@ -1666,7 +1906,12 @@ transport is live."
 Removes handlers and cleans up async processes."
   ;; Remove all handlers
   (tramp-rpc--process-handler-remove)
-  ;; Clean up all async processes.
+  (remove-hook 'tramp-rpc-connection-established-functions
+               #'tramp-rpc--reattach-persisted-processes)
+  (maphash (lambda (_key state)
+             (tramp-rpc--persist-cancel-reconnect (plist-get state :vec)))
+           tramp-rpc--persist-reconnects)
+  ;; Clean up all async processes.  Without a VEC nothing is suspended.
   (tramp-rpc--cleanup-async-processes)
   ;; Clean up PTY processes.
   (tramp-rpc--cleanup-pty-processes)
@@ -1726,6 +1971,8 @@ processes that are already gone."
           #'tramp-rpc--cleanup-pty-processes t)
 (add-hook 'tramp-rpc-notification-functions
           #'tramp-rpc--handle-process-notification t)
+(add-hook 'tramp-rpc-connection-established-functions
+          #'tramp-rpc--reattach-persisted-processes)
 
 (provide 'tramp-rpc-process)
 ;;; tramp-rpc-process.el ends here

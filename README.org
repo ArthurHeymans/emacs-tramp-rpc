@@ -308,6 +308,7 @@ The dispatcher exposes these public methods:
 | Process | ~process.close_stdin~ | Close managed process stdin. |
 | Process | ~process.kill~ | Signal a managed process. |
 | Process | ~process.signal~ | Signal a positive OS PID permitted by the server's credentials. |
+| Process | ~process.reattach~ | Resume output of processes from an earlier connection (daemon only). |
 | PTY | ~process.start_pty~ | Start a pseudo-terminal process; its output is pushed. |
 | PTY | ~process.write_pty~ | Write pseudo-terminal input. |
 | PTY | ~process.resize_pty~ | Resize a pseudo-terminal. |
@@ -317,6 +318,7 @@ The dispatcher exposes these public methods:
 | System | ~system.info~ | Return server and host information. |
 | System | ~system.statvfs~ | Return filesystem capacity information. |
 | System | ~system.groups~ | Return supplementary groups. |
+| System | ~daemon.shutdown~ | Terminate managed processes and stop the daemon (daemon only). |
 | Commands | ~commands.run_parallel~ | Run commands concurrently. |
 | Commands | ~ancestors.scan~ | Scan ancestor directories. |
 | High-level | ~highlevel.test_files_in_dir~ | Find named files in a directory. |
@@ -330,7 +332,9 @@ The server also pushes notifications, which carry no request id:
 - =process.output= carries =stdout= and =stderr= bytes of a started
   process (PTY output arrives as =stdout=), and =process.exit= its
   =exit_code= plus the terminating =signal=, if any.  A process only
-  starts pushing after its start response has been written.
+  starts pushing after its start response has been written.  A daemon
+  numbers pipe output with =seq= so a reconnecting client can resume
+  after the last chunk it received.
 
 * Binary Deployment
 
@@ -507,6 +511,46 @@ explicitly rather than risk overwriting a concurrently created destination.
   completion.  A quit inside a request write still retires the connection
   because the frame may be incomplete, and RPC timeouts and transport failures
   keep tearing the connection down.
+
+** Persistent processes
+
+With ~tramp-rpc-persist-processes~ set, remote pipe processes (language
+servers, compilations, agents started with ~make-process~) survive a lost
+connection, for example after the laptop slept or the network changed:
+
+#+begin_src emacs-lisp
+(setq tramp-rpc-persist-processes t)
+#+end_src
+
+The server then runs as a daemon on the remote host, one per Emacs session
+and host, reached through a small proxy that SSH starts.  When the SSH
+session dies unexpectedly:
+
+- Remote pipe processes keep running.  Their output is buffered by the
+  daemon; once 8 MiB is undelivered the daemon stops reading and the
+  process sees ordinary pipe backpressure, so no output is dropped.
+- The local process objects stay alive in a suspended state.  Their
+  buffers, filters, and sentinels are untouched.
+- tramp-rpc probes the host in the background (see
+  ~tramp-rpc-persist-reconnect-delays~) and reconnects once it answers
+  without a password prompt.  Any access to the host, or writing to,
+  signaling, or closing a suspended process, reconnects right away.
+- On reconnect, each process resumes after the last output Emacs
+  received, and exits that happened meanwhile are delivered with their
+  status.
+
+A suspended process that is deleted locally is terminated on the remote
+host at the next connection.  PTY processes and explicit disconnects
+(~tramp-cleanup-connection~, ~tramp-cleanup-all-connections~) still
+terminate remote processes, and exiting Emacs shuts its daemons down.  A
+daemon that Emacs never returns to exits after
+~tramp-rpc-persist-idle-timeout~ (one week by default), or ten minutes after
+its last process is gone.
+
+Daemon state lives in =~/.cache/emacs/tramp-rpc/daemons/= on the remote
+host; =<session>.log= records connections, process starts and exits.  The
+socket path must fit the platform's Unix socket limit (about 100 bytes), so
+a very long remote =$HOME= prevents persistence.
 
 * Troubleshooting
 

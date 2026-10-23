@@ -2777,6 +2777,9 @@ responses, and RPC-specific caches (direnv, executable, file-exists,
     ;; therefore may no longer be reachable through `tramp-rpc--disconnect'.
     ;; Generic TRAMP cleanup is explicit ownership cleanup for those orphans.
     (tramp-rpc--cleanup-pty-processes vec)
+    ;; Relays suspended by an earlier transport loss belong to no live
+    ;; generation, so the disconnect above cannot reach them.
+    (tramp-rpc--discard-suspended-processes vec)
     ;; Clear RPC-specific caches for this connection.
     (tramp-rpc--clear-direnv-cache vec)
     (tramp-rpc--clear-file-caches-for-connection vec)

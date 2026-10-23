@@ -44,6 +44,7 @@
 ;; Functions from tramp-rpc.el
 (declare-function tramp-rpc-file-name-p "tramp-rpc")
 (declare-function tramp-rpc--forget-managed-process "tramp-rpc-process" (process))
+(declare-function tramp-rpc--persist-resume "tramp-rpc-process" (process))
 
 ;; Variables from tramp-rpc.el / tramp-rpc-process.el
 
@@ -127,6 +128,7 @@ Return `not-managed' when PROCESS must use the native handler."
          (process-get proc :tramp-rpc-connection))
         nil))
      (t
+      (tramp-rpc--persist-resume proc)
       (let ((vec (process-get proc :tramp-rpc-vec))
             (pid (process-get proc :tramp-rpc-pid)))
         (tramp-rpc--debug "%s pipe pid=%s len=%d" operation pid (length string))
@@ -192,7 +194,9 @@ PROCESS is the process being handled."
                                      (data . ,(msgpack-bin-make eof-char)))
                                    (process-get proc :tramp-rpc-connection)))
               ;; Pipe processes: a queue failure must reach the caller.
-              (tramp-rpc--close-remote-stdin vec pid proc)))))
+              (progn
+                (tramp-rpc--persist-resume proc)
+                (tramp-rpc--close-remote-stdin vec pid proc))))))
        ;; Not a tramp-rpc process
        (t (tramp-run-real-handler #'process-send-eof (and process (list process))))))))
 
@@ -220,10 +224,12 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
       (setq pid process
             vec (tramp-dissect-file-name remote))))
     (when (and pid vec)
-      (let ((connection (and rpc-process
-                             (process-get rpc-process :tramp-rpc-connection))))
+      (let (connection)
         (condition-case err
             (progn
+              (when rpc-process
+                (tramp-rpc--persist-resume rpc-process)
+                (setq connection (process-get rpc-process :tramp-rpc-connection)))
               (cond
                ;; A numeric PID names an arbitrary remote OS process, not an
                ;; entry in the RPC server's managed-process registry.

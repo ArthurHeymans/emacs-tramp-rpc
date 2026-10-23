@@ -75,6 +75,11 @@ No RPC can be sent any more; functions remove local state tied to PROCESS.")
 METHOD is the notification name, for example \"fs.events\", and PARAMS its
 decoded parameters.  Notifications nobody handles are discarded.")
 
+(defvar tramp-rpc-connection-established-functions nil
+  "Functions called with VEC and CONNECTION once a new transport is ready.
+CONNECTION has passed its system.info handshake and accepts RPCs.  Errors
+are logged and do not fail the connection.")
+
 (define-error 'tramp-rpc-server-unavailable
   "TRAMP-RPC server binary is unavailable" 'remote-file-error)
 
@@ -170,6 +175,94 @@ silently discarding the connection, and detect a dead connection.")
   "Return the -o arguments for user and default SSH options."
   (mapcan (lambda (opt) (list "-o" opt))
           (append tramp-rpc-ssh-options tramp-rpc--default-ssh-options)))
+
+(defcustom tramp-rpc-persist-processes nil
+  "When non-nil, remote pipe processes survive a lost connection.
+The server then runs as a daemon on the remote host.  When the SSH session
+dies unexpectedly (sleep, network change), pipe processes keep running and
+their output is buffered remotely.  On the next connection to the host the
+local process objects are reattached and the missed output is delivered.
+
+PTY processes and explicit disconnects (`tramp-cleanup-connection') still
+terminate remote processes.  Exiting Emacs shuts the daemons down.
+
+Takes effect for new connections."
+  :type 'boolean
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-persist-idle-timeout (* 7 24 3600)
+  "Seconds a remote daemon with running processes waits for Emacs.
+After this long without a connection the daemon terminates its processes
+and exits.  A daemon without processes exits after ten minutes."
+  :type 'integer
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-persist-reconnect-delays '(5 15 30 60)
+  "Delays in seconds between automatic reconnection attempts.
+After a connection with suspended processes is lost, tramp-rpc probes the
+host in the background and reconnects once it answers.  The last delay
+repeats.  Hosts that need a password are not reconnected automatically;
+any access to the host or to a suspended process reconnects them."
+  :type '(repeat number)
+  :group 'tramp-rpc)
+
+(defvar tramp-rpc--session-uuid
+  (format "%06x%06x" (random #x1000000) (random #x1000000))
+  "Random identifier of this Emacs session.
+Each Emacs session talks to its own remote daemons.")
+
+(defun tramp-rpc--short-hash (object)
+  "Return a 6-character hash of OBJECT's printed representation."
+  (substring (secure-hash 'sha256 (prin1-to-string object)) 0 6))
+
+(defun tramp-rpc--persist-session-id (vec binary-path)
+  "Return the daemon session ID for VEC served by BINARY-PATH.
+A different server build gets a different daemon, so a redeployed binary
+never talks to a daemon speaking an older protocol.  The ID is kept short
+because it ends up in a Unix socket path."
+  (format "%s-%s-%s"
+          tramp-rpc--session-uuid
+          (tramp-rpc--short-hash (tramp-rpc--connection-key vec))
+          (tramp-rpc--short-hash binary-path)))
+
+(defun tramp-rpc--persist-server-args (vec binary-path)
+  "Return extra server arguments for VEC's BINARY-PATH, or nil."
+  (when tramp-rpc-persist-processes
+    (list "--connect" (tramp-rpc--persist-session-id vec binary-path)
+          "--idle-timeout"
+          (number-to-string (max 1 (truncate tramp-rpc-persist-idle-timeout))))))
+
+(defun tramp-rpc--persistent-transport-p (process)
+  "Return non-nil when transport PROCESS talks to a persistent daemon."
+  (and (processp process) (process-get process :tramp-rpc-persistent)))
+
+(defconst tramp-rpc--daemon-shutdown-timeout 3
+  "Seconds to wait for a daemon to acknowledge `daemon.shutdown'.")
+
+(defun tramp-rpc--shutdown-daemon (vec connection)
+  "Ask the daemon behind CONNECTION for VEC to stop its processes and exit."
+  (let ((tramp-rpc-call-timeout tramp-rpc--daemon-shutdown-timeout))
+    (condition-case err
+        (tramp-rpc--call vec "daemon.shutdown" nil connection)
+      ((error quit)
+       (tramp-rpc--debug "daemon.shutdown failed for %s: %S"
+                         (tramp-file-name-host vec) err)))))
+
+(defun tramp-rpc--shutdown-all-daemons ()
+  "Shut down the daemons of all live persistent connections.
+Run from `kill-emacs-hook': once Emacs exits nothing can reattach to the
+remote processes, so they must not run until the idle timeout."
+  (let (live)
+    (maphash (lambda (_key conn)
+               (let ((process (tramp-rpc-connection-process conn)))
+                 (when (and (process-live-p process)
+                            (tramp-rpc--persistent-transport-p process))
+                   (push conn live))))
+             tramp-rpc--connections)
+    (dolist (conn live)
+      (tramp-rpc--shutdown-daemon (tramp-rpc-connection-vec conn) conn))))
+
+(add-hook 'kill-emacs-hook #'tramp-rpc--shutdown-all-daemons)
 
 (defcustom tramp-rpc-ssh-args nil
   "Raw SSH arguments to pass when connecting.
@@ -783,7 +876,11 @@ instead of invoking the callbacks.  EVENT is the process event string."
           (run-hook-with-args 'tramp-rpc-transport-terminate-functions
                               vec process conn)
         ((error quit)
-         (tramp-rpc--debug "transport terminate hook failed: %S" hook-error))))
+         (tramp-rpc--debug "transport terminate hook failed: %S" hook-error)))
+      ;; An explicit disconnect ends every remote process anyway; let the
+      ;; daemon exit now instead of after its idle timeout.
+      (when (tramp-rpc--persistent-transport-p process)
+        (tramp-rpc--shutdown-daemon vec conn)))
     (setf (tramp-rpc-connection-transport-cleaned conn) t
           (tramp-rpc-connection-transport-dead conn) t)
     ;; Wake synchronous callers after remote cleanup.  The injected errors
@@ -1204,8 +1301,10 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
                          ;; user's home environment rather than preserving the
                          ;; SSH user's HOME.
                          (list "-u" (tramp-file-name-user vec) "-H"
-                               binary-path))
-                      (list host binary-path))))
+                               binary-path)
+                         (tramp-rpc--persist-server-args vec binary-path))
+                      (append (list host binary-path)
+                              (tramp-rpc--persist-server-args vec binary-path)))))
          ;; Use TRAMP's standard naming so tramp-get-connection-process works
          (process-name (tramp-get-connection-name vec))
          (buffer-name (tramp-buffer-name vec))
@@ -1245,6 +1344,8 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
            :noquery t
            :stderr stderr-buffer
            :filter #'tramp-rpc--connection-filter))
+    (when tramp-rpc-persist-processes
+      (process-put process :tramp-rpc-persistent t))
 
     (condition-case start-error
         (progn
@@ -1273,6 +1374,14 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
                       (list (format "Server on %s reports protocol revision %S; expected %d.  Rebuild and redeploy the matching server"
                                     host revision tramp-rpc-protocol-revision))))
             (tramp-rpc--cache-system-info vec info))
+
+          (let ((conn (tramp-rpc--get-connection vec)))
+            (condition-case hook-error
+                (run-hook-with-args
+                 'tramp-rpc-connection-established-functions vec conn)
+              ((error quit)
+               (tramp-rpc--debug "connection-established hook failed: %S"
+                                 hook-error))))
 
           ;; Set connection-local variables in the connection buffer.
           ;; Every TRAMP backend must call this after establishing the
@@ -1355,6 +1464,25 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
       ;; properties.
       (tramp-cleanup-connection
        bootstrap-vec 'keep-debug 'keep-password 'keep-processes))))
+
+(defun tramp-rpc--ssh-probe-command (vec)
+  "Return an SSH command that checks VEC's host is reachable without prompts.
+It bypasses any ControlMaster, which may be the dead connection being
+replaced, and fails instead of asking for a password."
+  (let* ((sudo-ssh-user (tramp-rpc--detect-sudo-elevation vec))
+         (user (or sudo-ssh-user (tramp-file-name-user vec)))
+         (port (tramp-rpc--port-to-string (tramp-rpc--ssh-detail-port vec)))
+         (proxyjump (tramp-rpc--hops-to-proxyjump vec)))
+    (append (list "ssh")
+            tramp-rpc-ssh-args
+            (tramp-rpc--ssh-identity-args user port proxyjump)
+            (list "-o" "BatchMode=yes"
+                  "-o" "ConnectTimeout=10"
+                  "-o" "ControlMaster=no"
+                  "-o" "ControlPath=none"
+                  "-o" "StrictHostKeyChecking=accept-new")
+            (tramp-rpc--ssh-option-args)
+            (list (tramp-file-name-host vec) "true"))))
 
 (defun tramp-rpc--connect (vec)
   "Establish an RPC connection to VEC."
