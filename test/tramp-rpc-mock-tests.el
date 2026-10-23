@@ -9399,6 +9399,30 @@ SPEC is (RELAY BUFFER TRANSPORT CONNECTION PID).  RELAY is not yet in
   (interactive)
   (ert-run-tests-interactively '(tag :server)))
 
+(ert-deftest tramp-rpc-mock-test-dead-generation-releases-connection-buffer ()
+  "A dead transport cannot write into the buffer its replacement reuses."
+  (let* ((vec (tramp-dissect-file-name "/rpc:detach:/tmp/"))
+         (buffer (generate-new-buffer " *tramp-rpc-detach*"))
+         (process (start-process "tramp-rpc-detach" buffer "sleep" "10"))
+         (conn (tramp-rpc--make-connection :process process :buffer buffer :vec vec))
+         (tramp-rpc--connections (make-hash-table :test 'equal))
+         (tramp-rpc-transport-cleanup-functions nil))
+    (unwind-protect
+        (progn
+          (puthash (tramp-rpc--connection-key vec) conn tramp-rpc--connections)
+          (tramp-rpc--attach-connection conn)
+          (tramp-rpc--install-connection-sentinel process vec)
+          (tramp-rpc--connection-transport-death process vec "lost\n")
+          (should-not (process-buffer process))
+          (should (eq (process-filter process) #'ignore))
+          ;; The reaped process's status line must not reach the buffer.
+          (with-current-buffer buffer (erase-buffer))
+          (delete-process process)
+          (accept-process-output nil 0.1)
+          (should (zerop (buffer-size buffer))))
+      (when (process-live-p process) (delete-process process))
+      (kill-buffer buffer))))
+
 ;;; Persistent processes
 
 (defmacro tramp-rpc-mock-test--with-persist (bindings &rest body)

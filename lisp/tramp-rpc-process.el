@@ -1778,6 +1778,14 @@ earlier reattach failed is retried directly."
   "Make sure pipe relay PROCESS is attached before using its connection.
 Reconnects when PROCESS is suspended and signals `remote-file-error' when
 that is not possible."
+  ;; The transport can be dead before its sentinel has run.  Retire it now
+  ;; so the relay is suspended rather than written to a dead connection.
+  (let ((transport (process-get process :tramp-rpc-connection-process)))
+    (when (and (not (process-get process :tramp-rpc-suspended))
+               (tramp-rpc--persistent-transport-p transport)
+               (not (process-live-p transport)))
+      (tramp-rpc--connection-transport-death
+       transport (process-get process :tramp-rpc-vec) "transport died\n")))
   (when (process-get process :tramp-rpc-suspended)
     (let ((vec (process-get process :tramp-rpc-vec)))
       (condition-case err
@@ -1805,7 +1813,7 @@ when Emacs next connects to the host, or after its idle timeout."
       (when-let* ((timer (plist-get state :timer)))
         (cancel-timer timer))
       (when-let* ((probe (plist-get state :probe)))
-        (set-process-sentinel probe #'ignore)
+        (process-put probe :tramp-rpc-cancelled t)
         (when (process-live-p probe)
           (delete-process probe)))
       (remhash key tramp-rpc--persist-reconnects))))
@@ -1844,19 +1852,15 @@ Emacs; the blocking reconnect starts only once the host answers."
            (tramp-rpc--debug "reattach to %s failed: %S" key err)
            (tramp-rpc--persist-schedule-reconnect vec (1+ attempt)))))
        (t
-        (let ((probe
-               (make-process
-                :name (format " *tramp-rpc-probe %s*" (tramp-file-name-host vec))
-                :command (tramp-rpc--ssh-probe-command vec)
-                :connection-type 'pipe
-                :noquery t
-                :sentinel
-                (lambda (process _event)
-                  (unless (process-live-p process)
-                    (tramp-rpc--persist-probe-finished
-                     vec attempt (eq (process-exit-status process) 0)))))))
-          (puthash key (list :vec vec :attempt attempt :probe probe)
-                   tramp-rpc--persist-reconnects)))))))
+        (let (probe)
+          (setq probe
+                (tramp-rpc--start-reachability-probe
+                 vec (lambda (reachable)
+                       (unless (and probe (process-get probe :tramp-rpc-cancelled))
+                         (tramp-rpc--persist-probe-finished vec attempt reachable)))))
+          (when probe
+            (puthash key (list :vec vec :attempt attempt :probe probe)
+                     tramp-rpc--persist-reconnects))))))))
 
 (defun tramp-rpc--persist-probe-finished (vec attempt reachable)
   "Continue automatic reconnection of VEC after probe ATTEMPT.

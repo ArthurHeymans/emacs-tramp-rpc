@@ -883,6 +883,12 @@ instead of invoking the callbacks.  EVENT is the process event string."
         (tramp-rpc--shutdown-daemon vec conn)))
     (setf (tramp-rpc-connection-transport-cleaned conn) t
           (tramp-rpc-connection-transport-dead conn) t)
+    ;; A replacement generation reuses the connection buffer.  Late output
+    ;; of the dead process, and the status line the default sentinel inserts
+    ;; once Emacs reaps it, must not land there and break its framing.
+    (when (processp process)
+      (set-process-filter process #'ignore)
+      (set-process-buffer process nil))
     ;; Wake synchronous callers after remote cleanup.  The injected errors
     ;; stay in the generation until their waiters consume them.
     (dolist (id (tramp-rpc-connection-pending-ids conn))
@@ -1465,24 +1471,83 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
       (tramp-cleanup-connection
        bootstrap-vec 'keep-debug 'keep-password 'keep-processes))))
 
-(defun tramp-rpc--ssh-probe-command (vec)
-  "Return an SSH command that checks VEC's host is reachable without prompts.
-It bypasses any ControlMaster, which may be the dead connection being
-replaced, and fails instead of asking for a password."
+(defconst tramp-rpc--probe-timeout 120
+  "Seconds before a background reachability probe is abandoned.
+Generous because SSH authentication can fall back through several methods
+when an agent does not answer non-interactive requests.")
+
+(defun tramp-rpc--ssh-probe-command (vec &optional socket-path)
+  "Return an SSH command that checks VEC's host accepts us without prompts.
+With SOCKET-PATH the command establishes the ControlMaster there and exits
+once it runs in the background, so the reconnect that follows reuses it.
+Without, it runs `true' over a connection of its own."
   (let* ((sudo-ssh-user (tramp-rpc--detect-sudo-elevation vec))
          (user (or sudo-ssh-user (tramp-file-name-user vec)))
          (port (tramp-rpc--port-to-string (tramp-rpc--ssh-detail-port vec)))
          (proxyjump (tramp-rpc--hops-to-proxyjump vec)))
-    (append (list "ssh")
+    (append (list "ssh" "-n" "-o" "RequestTTY=no")
             tramp-rpc-ssh-args
             (tramp-rpc--ssh-identity-args user port proxyjump)
             (list "-o" "BatchMode=yes"
                   "-o" "ConnectTimeout=10"
-                  "-o" "ControlMaster=no"
-                  "-o" "ControlPath=none"
                   "-o" "StrictHostKeyChecking=accept-new")
+            (if socket-path
+                (list "-o" "ControlMaster=yes"
+                      "-o" (format "ControlPath=%s" socket-path)
+                      "-o" (format "ControlPersist=%s"
+                                   tramp-rpc-controlmaster-persist))
+              (list "-o" "ControlMaster=no" "-o" "ControlPath=none"))
             (tramp-rpc--ssh-option-args)
-            (list (tramp-file-name-host vec) "true"))))
+            (if socket-path
+                (list "-N" (tramp-file-name-host vec))
+              (list (tramp-file-name-host vec) "true")))))
+
+(defun tramp-rpc--start-reachability-probe (vec callback)
+  "Check in the background whether VEC's host accepts a connection.
+Never prompts.  Call CALLBACK with non-nil when the host is reachable.
+With `tramp-rpc-use-controlmaster' a live master proves it at once;
+otherwise the probe establishes one.  Returns the probe process, or nil
+when CALLBACK has already been called."
+  (if (and tramp-rpc-use-controlmaster
+           (tramp-rpc--controlmaster-active-p vec))
+      (progn (funcall callback t) nil)
+    (let* ((socket-path (and tramp-rpc-use-controlmaster
+                             (tramp-rpc--controlmaster-socket-path vec)))
+           done timer process)
+      (when socket-path
+        (tramp-rpc--ensure-controlmaster-directory)
+        ;; Not active, so stale: OpenSSH refuses to create a master on it.
+        (when (file-exists-p socket-path)
+          (remhash socket-path tramp-rpc--owned-controlmasters)
+          (delete-file socket-path)))
+      (cl-flet ((finish (reachable)
+                  (unless done
+                    (setq done t)
+                    (when timer (cancel-timer timer))
+                    (funcall callback reachable))))
+        (setq process
+              (make-process
+               :name (format " *tramp-rpc-probe %s*" (tramp-file-name-host vec))
+               :command (tramp-rpc--ssh-probe-command vec socket-path)
+               :connection-type 'pipe
+               :noquery t
+               :sentinel
+               (lambda (probe _event)
+                 (unless (process-live-p probe)
+                   (let ((reachable (and (eq (process-exit-status probe) 0)
+                                         (or (null socket-path)
+                                             (file-exists-p socket-path)))))
+                     (when (and reachable socket-path)
+                       (let ((attrs (file-attributes socket-path 'integer)))
+                         (puthash socket-path (cons probe (nth 10 attrs))
+                                  tramp-rpc--owned-controlmasters)))
+                     (finish reachable))))))
+        (setq timer (run-at-time tramp-rpc--probe-timeout nil
+                                 (lambda ()
+                                   (when (process-live-p process)
+                                     (delete-process process))
+                                   (finish nil))))
+        process))))
 
 (defun tramp-rpc--connect (vec)
   "Establish an RPC connection to VEC."
