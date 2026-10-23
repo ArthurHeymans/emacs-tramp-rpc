@@ -45,7 +45,7 @@ use tokio::time::Instant;
 use crate::handlers::HandlerResult;
 use crate::handlers::process::{
     PERSIST_PROCESSES, attach_notification_writer, cleanup_managed_processes,
-    detach_notification_writer, has_live_processes, has_state, sweep_delivered_exits,
+    detach_notification_writer, has_live_processes, has_state, run_sender,
 };
 use crate::protocol::RpcError;
 
@@ -60,7 +60,6 @@ const SESSION_END_WAIT: Duration = Duration::from_secs(10);
 const DAEMON_READY_WAIT: Duration = Duration::from_secs(10);
 /// How long connect mode retries when another starter won the lock race.
 const CONNECT_RETRY_WAIT: Duration = Duration::from_secs(5);
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// `sun_path` holds 104 bytes on macOS/BSD and 108 on Linux, including NUL.
 const MAX_SOCKET_PATH: usize = 103;
@@ -260,9 +259,12 @@ fn report_ready(ready: &mut Option<OwnedFd>, status: u8) {
 struct Session {
     writer: WriterHandle,
     task: JoinHandle<()>,
+    /// The `--connect` proxy on the other end of the socket.
+    peer_pid: Option<i32>,
 }
 
 fn start_session(stream: UnixStream) -> Session {
+    let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     let (read_half, write_half) = stream.into_split();
     let writer: WriterHandle = Arc::new(FrameWriter::new(BufWriter::new(
         Box::new(write_half) as Box<dyn AsyncWrite + Unpin + Send>
@@ -287,12 +289,41 @@ fn start_session(stream: UnixStream) -> Session {
             .await;
         }
     });
-    Session { writer, task }
+    Session {
+        writer,
+        task,
+        peer_pid,
+    }
+}
+
+/// Terminate PID, the proxy of a connection a new client replaced.
+///
+/// It is typically blocked writing to an SSH session that stopped delivering
+/// anything, so it never sees the closed socket, and it keeps that sshd
+/// session alive with it.  Only a process still running this session's
+/// `--connect` is signalled, so a recycled PID is left alone.  Without
+/// `/proc` the proxy is left to exit on its own.
+fn terminate_replaced_proxy(pid: i32, session_id: &str) {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return;
+    };
+    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == b"--connect" && pair[1] == session_id.as_bytes())
+    {
+        daemon_log!("terminating replaced proxy pid={pid}");
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+    }
 }
 
 /// Close SESSION and wait for its teardown, so that no part of it overlaps
-/// the next connection.
-async fn end_session(mut session: Session) {
+/// the next connection.  When REPLACED_IN names the session, the connection
+/// was replaced by a new client and its proxy is terminated as well.
+async fn end_session(mut session: Session, replaced_in: Option<&str>) {
     detach_notification_writer();
     session.writer.close();
     if tokio::time::timeout(SESSION_END_WAIT, &mut session.task)
@@ -302,6 +333,9 @@ async fn end_session(mut session: Session) {
         daemon_log!("connection teardown timed out; aborting it");
         session.task.abort();
         let _ = session.task.await;
+    }
+    if let (Some(session_id), Some(pid)) = (replaced_in, session.peer_pid) {
+        terminate_replaced_proxy(pid, session_id);
     }
 }
 
@@ -395,6 +429,7 @@ async fn run_daemon(options: Options) -> ExitCode {
     };
 
     PERSIST_PROCESSES.store(true, Ordering::Release);
+    tokio::spawn(run_sender());
     daemon_log!(
         "daemon started: session={session_id} pid={} idle_timeout={}s",
         std::process::id(),
@@ -404,7 +439,6 @@ async fn run_daemon(options: Options) -> ExitCode {
 
     let mut session: Option<Session> = None;
     let mut idle_since = Instant::now();
-    let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     let reason = loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             break "shutdown requested";
@@ -415,7 +449,7 @@ async fn run_daemon(options: Options) -> ExitCode {
                 Ok((stream, _)) => {
                     if let Some(previous) = session.take() {
                         daemon_log!("new client replaces the current connection");
-                        end_session(previous).await;
+                        end_session(previous, Some(session_id)).await;
                     }
                     session = Some(start_session(stream));
                 }
@@ -442,14 +476,13 @@ async fn run_daemon(options: Options) -> ExitCode {
             _ = sigterm.recv() => break "SIGTERM",
             _ = sigint.recv() => break "SIGINT",
             _ = sighup.recv() => daemon_log!("ignoring SIGHUP"),
-            _ = sweep.tick() => sweep_delivered_exits(),
         }
     };
 
     daemon_log!("daemon exiting: {reason}");
     PERSIST_PROCESSES.store(false, Ordering::Release);
     if let Some(previous) = session.take() {
-        end_session(previous).await;
+        end_session(previous, None).await;
     }
     // Without persistence this terminates and reaps every managed child.
     if let Err(error) = cleanup_managed_processes().await {

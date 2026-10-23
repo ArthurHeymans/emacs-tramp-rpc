@@ -41,7 +41,7 @@ pub async fn after_response(method: &str, response: &Response) {
         return;
     }
     match method {
-        "process.reattach" => process::flush_attached().await,
+        "process.reattach" => process::wake_sender(),
         "daemon.shutdown" => crate::daemon::request_shutdown(),
         _ => {}
     }
@@ -229,6 +229,7 @@ async fn route(method: String, params: Value) -> HandlerResult {
         "process.close_stdin" => process::close_stdin(params).await,
         "process.kill" => process::kill(params).await,
         "process.reattach" => process::reattach(params).await,
+        "process.ack" => process::ack(params).await,
         "daemon.shutdown" => crate::daemon::shutdown_handler().await,
         "process.signal" => process::signal_pid(params).await,
 

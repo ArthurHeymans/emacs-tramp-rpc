@@ -4,43 +4,44 @@
 //!
 //! In daemon mode every managed pipe process gets an [`OutputLog`].  Its
 //! persistent push drains the pipes into the log whether or not a client is
-//! attached, and delivers the log to the client generation that owns it.
-//! Each chunk carries a sequence number; the client reports the last one it
-//! received when it reattaches, and delivery resumes after it.
+//! attached; the single sender task ([`run_sender`]) delivers logs to the
+//! client generation that owns them.  Pushes never write to a client, so a
+//! client that stopped reading cannot stall the children.
 //!
-//! Delivered chunks are retained (up to [`SENT_RETAIN_BYTES`]) because a
-//! successful write only means the bytes reached the dying transport, not the
-//! client.  Undelivered chunks are never dropped: once [`UNSENT_CAP_BYTES`] are
-//! pending the push stops reading and the child sees pipe backpressure.
+//! Each chunk carries a sequence number.  A written chunk is kept until the
+//! client acknowledges it with `process.ack`, because a successful write only
+//! means the bytes entered a transport that may be dying.  On reattach the
+//! client reports the last sequence it received and delivery resumes after
+//! it, so output is never lost.  Once [`PENDING_CAP_BYTES`] are unacknowledged
+//! the push stops reading and the child sees ordinary pipe backpressure.
 //!
-//! The log outlives the process: after exit it keeps the exit status until a
-//! client has received it (plus [`EXITED_RETAIN`]), or until a reattach that
-//! no longer lists the PID.
+//! The log outlives the process: it keeps the exit status until the client
+//! acknowledges it, or until a reattach that no longer lists the PID.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use rmpv::{Value, ext::from_value};
 use serde::Deserialize;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 use super::super::HandlerResult;
 use super::pipe::{discard_pipe_process, get_process_map};
-use super::push::{current_generation, current_writer, exit_params, write_notification};
+use super::push::{
+    current_generation, current_writer, exit_params, target_changed, write_notification,
+};
+use crate::WriterHandle;
 use crate::msgpack_map;
 use crate::protocol::RpcError;
 
 /// Set in daemon mode: pipe processes outlive their client connection.
 pub(crate) static PERSIST_PROCESSES: AtomicBool = AtomicBool::new(false);
 
-const UNSENT_CAP_BYTES: usize = 8 * 1024 * 1024;
-const SENT_RETAIN_BYTES: usize = 2 * 1024 * 1024;
-/// How long an exit status that was written to a client is kept for a
-/// reattach that might not have seen it.
-pub(crate) const EXITED_RETAIN: Duration = Duration::from_secs(10 * 60);
+/// Output a process may have pending, unsent or unacknowledged, before its
+/// push stops reading.
+const PENDING_CAP_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn enabled() -> bool {
     PERSIST_PROCESSES.load(Ordering::Acquire)
@@ -64,21 +65,18 @@ struct LogState {
     /// Highest sequence written to the attached client.
     sent_seq: u64,
     unsent_bytes: usize,
+    /// Bytes written but not yet acknowledged.
     retained_bytes: usize,
-    /// Highest sequence evicted from the retained window.
-    evicted_seq: u64,
     /// `Some` once the child exited and both pipes reached EOF.
     finished: Option<Option<ExitStatus>>,
-    exit_sent_at: Option<Instant>,
+    exit_sent: bool,
     /// Client generation the log is delivered to.
     attached_generation: u64,
 }
 
 pub(super) struct OutputLog {
     state: StdMutex<LogState>,
-    /// Serializes delivery so chunks reach the client in sequence order.
-    send_lock: Mutex<()>,
-    /// Signalled when undelivered output drops below the cap.
+    /// Signalled when pending output drops below the cap.
     pub(super) space: Notify,
 }
 
@@ -96,12 +94,10 @@ impl OutputLog {
                 sent_seq: 0,
                 unsent_bytes: 0,
                 retained_bytes: 0,
-                evicted_seq: 0,
                 finished: None,
-                exit_sent_at: None,
+                exit_sent: false,
                 attached_generation: generation,
             }),
-            send_lock: Mutex::new(()),
             space: Notify::new(),
         }
     }
@@ -113,7 +109,8 @@ impl OutputLog {
     }
 
     pub(super) fn has_space(&self) -> bool {
-        self.state().unsent_bytes < UNSENT_CAP_BYTES
+        let state = self.state();
+        state.unsent_bytes + state.retained_bytes < PENDING_CAP_BYTES
     }
 
     pub(super) fn push(&self, stdout: Vec<u8>, stderr: Vec<u8>) {
@@ -159,7 +156,7 @@ impl OutputLog {
             ));
         }
         match state.finished {
-            Some(status) if state.exit_sent_at.is_none() => Some(Delivery::Exit(status)),
+            Some(status) if !state.exit_sent => Some(Delivery::Exit(status)),
             _ => None,
         }
     }
@@ -179,45 +176,42 @@ impl OutputLog {
                 state.sent_seq = *seq;
                 state.unsent_bytes -= len;
                 state.retained_bytes += len;
-                while state.retained_bytes > SENT_RETAIN_BYTES {
-                    let Some(front) = state.chunks.front() else {
-                        break;
-                    };
-                    if front.seq > state.sent_seq {
-                        break;
-                    }
-                    let front = state.chunks.pop_front().expect("front chunk");
-                    state.retained_bytes -= front.len();
-                    state.evicted_seq = front.seq;
-                }
             }
-            Delivery::Exit(_) => state.exit_sent_at = Some(Instant::now()),
+            Delivery::Exit(_) => state.exit_sent = true,
         }
+    }
+
+    /// Release output up to SEQ the client confirmed it received.  Returns
+    /// true when EXIT confirms the exit status too, so the log is done.
+    fn ack(&self, seq: u64, exit: bool) -> bool {
+        let mut state = self.state();
+        let seq = seq.min(state.sent_seq);
+        while state.chunks.front().is_some_and(|chunk| chunk.seq <= seq) {
+            let front = state.chunks.pop_front().expect("front chunk");
+            state.retained_bytes -= front.len();
+        }
+        let done = exit && state.exit_sent;
         drop(state);
         self.space.notify_one();
+        done
     }
 
     /// Deliver the log to GENERATION, resuming after SINCE.
-    /// Returns true when output after SINCE was already evicted.
-    fn attach(&self, generation: u64, since: u64) -> bool {
+    fn attach(&self, generation: u64, since: u64) {
         let mut state = self.state();
         let since = since.min(state.sent_seq);
         while state.chunks.front().is_some_and(|chunk| chunk.seq <= since) {
             let front = state.chunks.pop_front().expect("front chunk");
             state.retained_bytes -= front.len();
         }
-        let lost = state.evicted_seq > since;
-        // Every remaining chunk is now pending again.
+        // Every remaining chunk is pending again.
         state.unsent_bytes += state.retained_bytes;
         state.retained_bytes = 0;
         state.sent_seq = since;
-        state.exit_sent_at = None;
+        state.exit_sent = false;
         state.attached_generation = generation;
-        lost
-    }
-
-    fn exit_delivered_before(&self, deadline: Instant) -> bool {
-        self.state().exit_sent_at.is_some_and(|at| at < deadline)
+        drop(state);
+        self.space.notify_one();
     }
 }
 
@@ -250,57 +244,104 @@ pub fn has_state() -> bool {
     !logs().is_empty()
 }
 
-/// Write pending output and exit of PID's LOG to the attached client.
-/// Stops at the first failed write; the remainder stays pending.
-pub(super) async fn flush(pid: u32, log: &OutputLog) {
-    let _guard = log.send_lock.lock().await;
+static SENDER_WAKE: Notify = Notify::const_new();
+
+/// Ask the sender task to deliver pending output and exits.
+pub fn wake_sender() {
+    SENDER_WAKE.notify_one();
+}
+
+/// Deliver output logs to the attached client, for the daemon's lifetime.
+///
+/// This is the only task that writes logs to a client.  A client that stops
+/// reading blocks it, not the output pushes; a new client abandons the
+/// blocked write, which belonged to a connection that is being torn down.
+pub async fn run_sender() {
     loop {
+        SENDER_WAKE.notified().await;
         let Some((writer, generation)) = current_writer() else {
-            return;
+            continue;
         };
-        let Some(delivery) = log.next_delivery(generation) else {
-            return;
-        };
-        let written = match &delivery {
-            Delivery::Output(seq, stdout, stderr) => {
-                let params = msgpack_map! {
-                    "pid" => pid,
-                    "seq" => *seq,
-                    "stdout" => if stdout.is_empty() { Value::Nil } else { Value::Binary(stdout.clone()) },
-                    "stderr" => if stderr.is_empty() { Value::Nil } else { Value::Binary(stderr.clone()) }
-                };
-                write_notification(&writer, "process.output", params).await
+        tokio::select! {
+            () = deliver(&writer, generation) => {}
+            () = target_changed(generation) => {}
+        }
+    }
+}
+
+/// Write what is pending for GENERATION, one item per log per pass so a
+/// chatty process cannot starve the others.  Stops at the first failed write.
+async fn deliver(writer: &WriterHandle, generation: u64) {
+    loop {
+        let attached: Vec<(u32, Arc<OutputLog>)> = logs()
+            .iter()
+            .filter(|(_, log)| log.attached_generation() == generation)
+            .map(|(pid, log)| (*pid, Arc::clone(log)))
+            .collect();
+        let mut progressed = false;
+        for (pid, log) in attached {
+            let Some(delivery) = log.next_delivery(generation) else {
+                continue;
+            };
+            let written = match &delivery {
+                Delivery::Output(seq, stdout, stderr) => {
+                    let params = msgpack_map! {
+                        "pid" => pid,
+                        "seq" => *seq,
+                        "stdout" => if stdout.is_empty() { Value::Nil } else { Value::Binary(stdout.clone()) },
+                        "stderr" => if stderr.is_empty() { Value::Nil } else { Value::Binary(stderr.clone()) }
+                    };
+                    write_notification(writer, "process.output", params).await
+                }
+                Delivery::Exit(status) => {
+                    write_notification(writer, "process.exit", exit_params(pid, *status)).await
+                }
+            };
+            if written.is_err() {
+                return;
             }
-            Delivery::Exit(status) => {
-                write_notification(&writer, "process.exit", exit_params(pid, *status)).await
-            }
-        };
-        if written.is_err() {
+            log.mark_sent(generation, &delivery);
+            progressed = true;
+        }
+        if !progressed {
             return;
         }
-        log.mark_sent(generation, &delivery);
     }
 }
 
-/// Deliver every log owned by the current client.
-pub async fn flush_attached() {
-    let generation = current_generation();
-    let attached: Vec<(u32, Arc<OutputLog>)> = logs()
-        .iter()
-        .filter(|(_, log)| log.attached_generation() == generation)
-        .map(|(pid, log)| (*pid, Arc::clone(log)))
-        .collect();
-    for (pid, log) in attached {
-        flush(pid, &log).await;
+/// Release output and exits the client confirmed it received.
+///
+/// Params: `{processes: [{pid, seq, exit}]}`: the last output sequence
+/// received per PID, and `exit` once its exit status arrived.
+pub async fn ack(params: Value) -> HandlerResult {
+    #[derive(Deserialize)]
+    struct Entry {
+        pid: u32,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        exit: bool,
     }
-}
+    #[derive(Deserialize)]
+    struct Params {
+        #[serde(default)]
+        processes: Vec<Entry>,
+    }
 
-/// Drop exit records that were delivered more than [`EXITED_RETAIN`] ago.
-pub fn sweep_delivered_exits() {
-    let Some(deadline) = Instant::now().checked_sub(EXITED_RETAIN) else {
-        return;
-    };
-    logs().retain(|_, log| !log.exit_delivered_before(deadline));
+    if !enabled() {
+        return Err(RpcError::invalid_params(
+            "process.ack requires a persistent server",
+        ));
+    }
+    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    for entry in params.processes {
+        if let Some(log) = log_for(entry.pid)
+            && log.ack(entry.seq, entry.exit)
+        {
+            forget(entry.pid);
+        }
+    }
+    Ok(Value::Boolean(true))
 }
 
 /// Reattach the calling client to processes started by earlier connections.
@@ -312,9 +353,8 @@ pub fn sweep_delivered_exits() {
 /// have no client handle any more: running ones are terminated and exit
 /// records are dropped.
 ///
-/// Returns `{missing: [pid], lost: [pid]}`: listed PIDs the server no longer
-/// knows, and PIDs whose output after `since` was partly evicted.  Pending
-/// output is delivered after the response is written.
+/// Returns `{missing: [pid]}`: listed PIDs the server no longer knows.
+/// Pending output is delivered after the response is written.
 pub async fn reattach(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
     struct Entry {
@@ -347,13 +387,10 @@ pub async fn reattach(params: Value) -> HandlerResult {
         .collect();
     let known: HashSet<u32> = snapshot.iter().map(|(pid, _)| *pid).collect();
 
-    let mut lost = Vec::new();
     let mut orphans = Vec::new();
     for (pid, log) in &snapshot {
         if let Some(since) = wanted.get(pid) {
-            if log.attach(generation, *since) {
-                lost.push(Value::from(*pid));
-            }
+            log.attach(generation, *since);
         } else if log.attached_generation() != generation {
             if log.is_finished() {
                 forget(*pid);
@@ -369,10 +406,9 @@ pub async fn reattach(params: Value) -> HandlerResult {
         .collect();
 
     crate::daemon::daemon_log!(
-        "process.reattach: listed={} missing={} lost={} orphans={orphans:?}",
+        "process.reattach: listed={} missing={} orphans={orphans:?}",
         wanted.len(),
-        missing.len(),
-        lost.len()
+        missing.len()
     );
     for pid in orphans {
         forget(pid);
@@ -380,8 +416,7 @@ pub async fn reattach(params: Value) -> HandlerResult {
     }
 
     Ok(msgpack_map! {
-        "missing" => Value::Array(missing),
-        "lost" => Value::Array(lost)
+        "missing" => Value::Array(missing)
     })
 }
 
@@ -428,7 +463,7 @@ mod tests {
         while let Some(delivery) = log.next_delivery(1) {
             log.mark_sent(1, &delivery);
         }
-        assert!(!log.attach(2, 1));
+        log.attach(2, 1);
         assert_eq!(chunk_seqs(&log), vec![2, 3]);
         assert_eq!(log.state().unsent_bytes, 2);
         let mut seqs = Vec::new();
@@ -448,35 +483,59 @@ mod tests {
     fn since_beyond_sent_is_clamped() {
         let log = OutputLog::new(1);
         log.push(b"x".to_vec(), Vec::new());
-        assert!(!log.attach(2, 99));
+        log.attach(2, 99);
         let delivery = log.next_delivery(2).expect("unsent chunk survives");
         assert!(matches!(delivery, Delivery::Output(1, ..)));
     }
 
     #[test]
-    fn retained_window_is_bounded_and_eviction_reports_loss() {
+    fn sent_output_is_kept_until_acked() {
         let log = OutputLog::new(1);
-        let big = vec![0u8; SENT_RETAIN_BYTES / 2 + 1];
-        for _ in 0..3 {
-            log.push(big.clone(), Vec::new());
+        for byte in *b"123" {
+            log.push(vec![byte], Vec::new());
         }
         while let Some(delivery) = log.next_delivery(1) {
             log.mark_sent(1, &delivery);
         }
-        assert!(log.state().retained_bytes <= SENT_RETAIN_BYTES);
-        assert_eq!(log.state().evicted_seq, 2);
-        assert!(!log.attach(2, 2), "nothing after seq 2 was evicted");
-        assert!(log.attach(3, 1), "seq 2 was evicted after since=1");
+        assert_eq!(chunk_seqs(&log), vec![1, 2, 3], "written is not received");
+        assert!(!log.ack(2, false));
+        assert_eq!(chunk_seqs(&log), vec![3]);
+        log.attach(2, 2);
+        assert!(matches!(
+            log.next_delivery(2),
+            Some(Delivery::Output(3, ..))
+        ));
     }
 
     #[test]
-    fn unsent_output_is_capped_not_dropped() {
+    fn ack_never_releases_unsent_output() {
         let log = OutputLog::new(1);
-        log.push(vec![0u8; UNSENT_CAP_BYTES], Vec::new());
+        log.push(b"x".to_vec(), Vec::new());
+        assert!(!log.ack(5, true));
+        assert_eq!(chunk_seqs(&log), vec![1]);
+    }
+
+    #[test]
+    fn acked_exit_releases_the_log() {
+        let log = OutputLog::new(1);
+        log.push(b"x".to_vec(), Vec::new());
+        log.finish(None);
+        while let Some(delivery) = log.next_delivery(1) {
+            log.mark_sent(1, &delivery);
+        }
+        assert!(!log.ack(1, false));
+        assert!(log.ack(1, true));
+    }
+
+    #[test]
+    fn pending_output_is_capped_until_acked() {
+        let log = OutputLog::new(1);
+        log.push(vec![0u8; PENDING_CAP_BYTES], Vec::new());
         assert!(!log.has_space());
-        assert_eq!(log.state().chunks.len(), 1);
         let delivery = log.next_delivery(1).expect("chunk");
         log.mark_sent(1, &delivery);
+        assert!(!log.has_space(), "written but unacknowledged");
+        log.ack(1, false);
         assert!(log.has_space());
     }
 

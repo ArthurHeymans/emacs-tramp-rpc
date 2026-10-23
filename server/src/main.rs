@@ -196,6 +196,7 @@ fn task_class(method: &str) -> TaskClass {
         | "process.signal"
         | "process.close_stdin"
         | "process.reattach"
+        | "process.ack"
         | "daemon.shutdown"
         | "process.kill_pty"
         | "process.close_pty" => TaskClass::Control,

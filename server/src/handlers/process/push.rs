@@ -35,6 +35,9 @@ struct NotificationTarget {
     generation: u64,
 }
 
+/// Notified whenever notifications start going to a different writer.
+static TARGET_CHANGED: Notify = Notify::const_new();
+
 static NOTIFICATION_TARGET: StdMutex<NotificationTarget> = StdMutex::new(NotificationTarget {
     writer: None,
     generation: 0,
@@ -61,15 +64,33 @@ pub(super) async fn stop_output_push(push: OutputPush) {
 /// Route notifications to WRITER as a new connection generation.
 /// Returns the generation.
 pub fn attach_notification_writer(writer: WriterHandle) -> u64 {
-    let mut target = target();
-    target.generation += 1;
-    target.writer = Some(writer);
-    target.generation
+    let generation = {
+        let mut target = target();
+        target.generation += 1;
+        target.writer = Some(writer);
+        target.generation
+    };
+    TARGET_CHANGED.notify_waiters();
+    generation
 }
 
 /// Stop routing notifications until the next connection attaches.
 pub fn detach_notification_writer() {
     target().writer = None;
+    TARGET_CHANGED.notify_waiters();
+}
+
+/// Return once notifications no longer go to GENERATION's writer.
+pub(super) async fn target_changed(generation: u64) {
+    loop {
+        let changed = TARGET_CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if current_writer().is_none_or(|(_, current)| current != generation) {
+            return;
+        }
+        changed.await;
+    }
 }
 
 pub fn init_notification_writer(writer: WriterHandle) {
@@ -227,7 +248,7 @@ async fn persistent_pipe_push(
             Err(_) => {
                 let status = abandon_unreadable_pipe(pid).await;
                 log.finish(status);
-                persist::flush(pid, &log).await;
+                persist::wake_sender();
                 break;
             }
         };
@@ -242,7 +263,9 @@ async fn persistent_pipe_push(
             );
             log.finish(result.exit);
         }
-        persist::flush(pid, &log).await;
+        if !idle || result.exited {
+            persist::wake_sender();
+        }
         if result.exited {
             break;
         }

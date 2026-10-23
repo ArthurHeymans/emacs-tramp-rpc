@@ -7,6 +7,8 @@ use rmpv::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -73,6 +75,9 @@ struct Client {
     frames: Receiver<Option<Value>>,
     next_id: u64,
     notifications: Vec<Value>,
+    /// While set the reader stops consuming the proxy's output, like an SSH
+    /// session that no longer delivers anything.
+    paused: Arc<AtomicBool>,
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -96,8 +101,13 @@ impl Client {
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("stdout");
         let (sender, frames) = channel();
+        let paused = Arc::new(AtomicBool::new(false));
+        let reader_paused = Arc::clone(&paused);
         std::thread::spawn(move || {
             loop {
+                while reader_paused.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 let mut header = [0u8; 4];
                 if stdout.read_exact(&mut header).is_err() {
                     let _ = sender.send(None);
@@ -120,7 +130,12 @@ impl Client {
             frames,
             next_id: 0,
             notifications: Vec::new(),
+            paused,
         }
+    }
+
+    fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
     }
 
     fn send(&mut self, method: &str, params: Value) -> u64 {
@@ -292,6 +307,28 @@ fn reattach(client: &mut Client, entries: &[(u64, u64)]) -> Value {
     )
 }
 
+fn ack(client: &mut Client, pid: u64, seq: u64, exit: bool) {
+    client.call(
+        "process.ack",
+        map(&[(
+            "processes",
+            Value::Array(vec![map(&[
+                ("pid", pid.into()),
+                ("seq", seq.into()),
+                ("exit", exit.into()),
+            ])]),
+        )]),
+    );
+}
+
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn pids(result: &Value, key: &str) -> Vec<u64> {
     field(result, key)
         .and_then(Value::as_array)
@@ -343,7 +380,6 @@ fn reattach_resumes_after_since_including_exit_while_detached() {
     second.call("system.info", Value::Nil);
     let result = reattach(&mut second, &[(pid, since)]);
     assert!(pids(&result, "missing").is_empty());
-    assert!(pids(&result, "lost").is_empty());
     let exit = second.until_exit(pid).expect("exit is replayed");
     let code = field(&exit, "params")
         .and_then(|p| field(p, "exit_code"))
@@ -470,4 +506,107 @@ fn sigterm_exits_cleanly() {
     }
     assert!(!home.daemon_file(sid, "sock").exists());
     assert!(home.log(sid).contains("SIGTERM"));
+}
+
+/// The sequence of `seq 1 N` as written by the shell.
+fn seq_output(n: u32) -> Vec<u8> {
+    (1..=n)
+        .map(|i| format!("{i}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+#[test]
+fn a_stuck_client_stalls_no_process_and_loses_nothing() {
+    let home = Home::new();
+    let sid = "stuck";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    // Several MB: far beyond every pipe and socket buffer in the way.
+    let pid = start(&mut first, "sleep 0.3; seq 1 600000; exit 3");
+    // FIRST stops reading, like a client behind a dead SSH session: writes
+    // to it block and everything written so far never arrives.
+    first.pause();
+    wait_for("the child to finish while its client is stuck", || {
+        home.log(sid).contains(&format!("process.exit: pid={pid}"))
+    });
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    let result = reattach(&mut second, &[(pid, 0)]);
+    assert!(pids(&result, "missing").is_empty());
+    let exit = second.until_exit(pid).expect("exit after reattach");
+    let output: Vec<u8> = outputs(&second.notifications, pid)
+        .into_iter()
+        .flat_map(|(_, stdout)| stdout)
+        .collect();
+    assert!(
+        output == seq_output(600_000),
+        "every byte replayed, including those written to the stuck client ({} bytes)",
+        output.len()
+    );
+    let code = field(&exit, "params").and_then(|p| field(p, "exit_code"));
+    assert_eq!(code.and_then(Value::as_i64), Some(3));
+
+    // The stuck proxy never sees its socket close; the daemon ends it.
+    #[cfg(target_os = "linux")]
+    wait_for("the replaced proxy to be terminated", || {
+        first.child.try_wait().ok().flatten().is_some()
+    });
+}
+
+#[test]
+fn acknowledged_output_is_released() {
+    let home = Home::new();
+    let sid = "acks";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    let pid = start(
+        &mut first,
+        "echo one; echo two; sleep 1; echo three; sleep 30",
+    );
+    wait_for("two lines", || {
+        let _ = first.closed_within(Duration::from_millis(50));
+        outputs(&first.notifications, pid).len() >= 2
+            || outputs(&first.notifications, pid)
+                .iter()
+                .map(|(_, out)| out.len())
+                .sum::<usize>()
+                >= 8
+    });
+    let acked = outputs(&first.notifications, pid).last().expect("output").0;
+    ack(&mut first, pid, acked, false);
+    first.kill();
+
+    // Only output after the acknowledgement is replayed, even for since=0.
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    reattach(&mut second, &[(pid, 0)]);
+    let replayed = second.first_output_seq(pid);
+    assert!(
+        replayed > acked,
+        "acked output {acked} replayed as {replayed}"
+    );
+}
+
+#[test]
+fn an_acknowledged_exit_releases_the_process() {
+    let home = Home::new();
+    let sid = "ackexit";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    let pid = start(&mut first, "echo done; exit 4");
+    first.until_exit(pid).expect("exit");
+    let last = outputs(&first.notifications, pid).last().expect("output").0;
+    ack(&mut first, pid, last, true);
+    first.kill();
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    let result = reattach(&mut second, &[(pid, last)]);
+    assert_eq!(
+        pids(&result, "missing"),
+        vec![pid],
+        "nothing left to report"
+    );
 }
