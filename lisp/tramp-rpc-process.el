@@ -1779,14 +1779,35 @@ reports the same sequences."
      tramp-rpc--async-processes)
     relays))
 
+(defun tramp-rpc--relays-to-reattach (vec transport)
+  "Return VEC's live pipe relays the daemon behind TRANSPORT must keep.
+Besides suspended relays these are relays still routed through an earlier
+persistent transport, whose loss may not have been noticed yet.  A new
+client replaces that transport in the daemon, and the daemon terminates
+every process the reattach does not list."
+  (let ((key (tramp-rpc--connection-key vec))
+        relays)
+    (maphash
+     (lambda (local-process info)
+       (let ((current (plist-get info :connection-process)))
+         (when (and (process-live-p local-process)
+                    (equal (tramp-rpc--connection-key (plist-get info :vec)) key)
+                    (not (eq current transport))
+                    (or (process-get local-process :tramp-rpc-suspended)
+                        (tramp-rpc--persistent-transport-p current)))
+           (push local-process relays))))
+     tramp-rpc--async-processes)
+    relays))
+
 (defun tramp-rpc--reattach-persisted-processes (vec connection)
-  "Reconcile the daemon behind new CONNECTION with VEC's suspended relays.
+  "Reconcile the daemon behind new CONNECTION with VEC's pipe relays.
 Run from `tramp-rpc-connection-established-functions'.  Relays whose
 process the daemon no longer knows get an unknown exit status.  When the
 request fails the relays stay suspended and reconnection is retried."
   (when (tramp-rpc--persistent-transport-p
          (tramp-rpc-connection-process connection))
-    (let ((relays (tramp-rpc--suspended-relays vec)))
+    (let ((relays (tramp-rpc--relays-to-reattach
+                   vec (tramp-rpc-connection-process connection))))
       ;; Replayed output follows the response; route it to the relays first.
       (dolist (relay relays)
         (tramp-rpc--attach-relay relay connection))
