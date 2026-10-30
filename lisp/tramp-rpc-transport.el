@@ -399,6 +399,19 @@ treated like `tramp-own-remote-path'."
                                  tramp-rpc-own-remote-path))))
   :group 'tramp-rpc)
 
+(defcustom tramp-rpc-own-remote-path-from-server t
+  "Whether `tramp-own-remote-path' uses the RPC server's inherited PATH.
+When non-nil, `tramp-own-remote-path' expands to the PATH the server
+process received from the remote shell over SSH, which comes for free
+with the connection.  When nil, or when the server does not report its
+PATH, run the remote login shell to read PATH instead.  Set this to nil
+if PATH entries are only added by login-shell files such as
+~/.bash_profile, which a non-login SSH session does not read.
+Shell commands run via `shell-file-name' always append the login-shell
+PATH, fetched the first time such a command runs."
+  :type 'boolean
+  :group 'tramp-rpc)
+
 
 ;; ============================================================================
 ;; Connection management
@@ -2591,7 +2604,9 @@ succeeds."
         (unless own-path
           (setq own-path
                 (condition-case nil
-                    (or (tramp-rpc--fetch-remote-exec-path vec) '())
+                    (or (tramp-rpc--server-exec-path vec)
+                        (tramp-rpc--fetch-remote-exec-path vec)
+                        '())
                   (error (setq complete nil) '()))))
         (setq result (tramp-rpc--append-path-entries own-path result)))
        ((stringp entry)
@@ -2663,6 +2678,19 @@ Returns \"/bin/sh\" if the lookup fails."
                 "/bin/sh"))
           "/bin/sh"))
     (error "/bin/sh")))
+
+(defun tramp-rpc--server-exec-path (vec)
+  "Return the PATH directories the RPC server process inherited on VEC.
+The server is started through the user's shell over SSH, so its PATH
+already reflects the user's shell configuration.  It arrives with the
+connection's `system.info', so using it costs no extra round trip,
+unlike running a login shell.  Return nil when the server does not
+report PATH or `tramp-rpc-own-remote-path-from-server' is nil."
+  (when-let* ((tramp-rpc-own-remote-path-from-server)
+              (path (tramp-rpc--decode-string
+                     (alist-get 'path (tramp-rpc--system-info vec))))
+              ((not (string-empty-p path))))
+    (split-string path ":" t)))
 
 (defun tramp-rpc--fetch-remote-exec-path (vec)
   "Fetch the remote PATH from VEC using the user's login shell.

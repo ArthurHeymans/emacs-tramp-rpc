@@ -267,6 +267,10 @@ pub struct FileAttributes {
     /// Symlink target as raw bytes (if symlink)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_target: Option<Vec<u8>>,
+    /// Whether the server user may execute the file, per access(X_OK).
+    /// Only filled by `file.stat`; directory listings leave it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 impl FileAttributes {
@@ -326,6 +330,12 @@ impl FileAttributes {
             pairs.push((
                 Value::String("link_target".into()),
                 Value::Binary(link_target.clone()),
+            ));
+        }
+        if let Some(executable) = self.executable {
+            pairs.push((
+                Value::String("executable".into()),
+                Value::Boolean(executable),
             ));
         }
 

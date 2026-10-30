@@ -150,6 +150,7 @@ fn get_file_attributes_at_inner(
         inode: stat_buf.st_ino as u64,
         dev: stat_buf.st_dev as u64,
         link_target,
+        executable: None,
     })
 }
 

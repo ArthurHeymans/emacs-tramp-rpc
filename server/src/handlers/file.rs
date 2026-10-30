@@ -95,6 +95,10 @@ pub async fn get_file_attributes(path: &Path, lstat: bool) -> Result<FileAttribu
             .await
             .unwrap_or((None, None));
 
+    // access(2) follows symlinks and applies the kernel's own rules (root,
+    // supplementary groups, ACLs), so clients need no uid/gid/groups lookup.
+    let executable = nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok();
+
     Ok(FileAttributes {
         file_type,
         nlinks: metadata.nlink(),
@@ -110,6 +114,7 @@ pub async fn get_file_attributes(path: &Path, lstat: bool) -> Result<FileAttribu
         inode: metadata.ino(),
         dev: metadata.dev(),
         link_target,
+        executable: Some(executable),
     })
 }
 

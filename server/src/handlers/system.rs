@@ -32,7 +32,8 @@ pub(super) async fn system_info() -> HandlerResult {
         "gid" => getgid().as_raw(),
         "home" => env::var("HOME").ok().into_value(),
         "user" => env::var("USER").ok().into_value(),
-        "shell" => shell.into_value()
+        "shell" => shell.into_value(),
+        "path" => env::var("PATH").ok().into_value()
     })
 }
 
