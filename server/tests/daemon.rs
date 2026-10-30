@@ -447,6 +447,66 @@ fn unlisted_processes_are_terminated_on_reattach() {
 }
 
 #[test]
+fn only_the_first_reattach_is_fresh() {
+    let home = Home::new();
+    let sid = "freshness";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    let result = reattach(&mut first, &[(999_999, 0)]);
+    assert_eq!(field(&result, "fresh"), Some(&Value::Boolean(true)));
+    assert_eq!(pids(&result, "missing"), vec![999_999]);
+    first.kill();
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    let result = reattach(&mut second, &[]);
+    assert_eq!(field(&result, "fresh"), Some(&Value::Boolean(false)));
+}
+
+#[test]
+fn reattach_terminates_superseded_daemons_and_their_processes() {
+    let home = Home::new();
+    let (old_sid, new_sid, unrelated_sid) =
+        ("emacs1-conn-old", "emacs1-conn-new", "emacs2-conn-old");
+    let mut old = Client::connect(&home, old_sid);
+    old.call("system.info", Value::Nil);
+    let orphan = start(&mut old, "sleep 30") as i32;
+    let old_daemon = home.daemon_pid(old_sid).expect("old daemon pid");
+    old.kill();
+    let mut unrelated = Client::connect(&home, unrelated_sid);
+    unrelated.call("system.info", Value::Nil);
+    let unrelated_daemon = home
+        .daemon_pid(unrelated_sid)
+        .expect("unrelated daemon pid");
+
+    let mut new = Client::connect(&home, new_sid);
+    new.call("system.info", Value::Nil);
+    let result = new.call(
+        "process.reattach",
+        map(&[
+            ("processes", Value::Array(vec![])),
+            ("supersedes", "emacs1-conn-".into()),
+        ]),
+    );
+    assert_eq!(
+        field(&result, "superseded"),
+        Some(&Value::Array(vec![old_sid.into()]))
+    );
+    wait_for("superseded daemon exit", || unsafe {
+        libc::kill(old_daemon, 0) != 0
+    });
+    wait_for("orphan termination", || unsafe {
+        libc::kill(orphan, 0) != 0
+    });
+    assert!(home.log(old_sid).contains("SIGTERM"));
+    assert_eq!(unsafe { libc::kill(unrelated_daemon, 0) }, 0);
+
+    let id = new.send("process.reattach", map(&[("supersedes", "emacs2-".into())]));
+    let response = new.response(id, WAIT).expect("response");
+    assert!(field(&response, "error").is_some_and(|e| !e.is_nil()));
+}
+
+#[test]
 fn concurrent_connects_start_one_daemon() {
     let home = Home::new();
     let sid = "race";

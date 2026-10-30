@@ -46,6 +46,7 @@
 (declare-function tramp-rpc--sudo-file-name-p "tramp-rpc")
 (declare-function tramp-rpc-deploy-plan "tramp-rpc-deploy" (vec &optional explicit force))
 (declare-function tramp-rpc-protocol-batch-params "tramp-rpc-protocol" (requests))
+(declare-function tramp-rpc--persist-pinned-binary "tramp-rpc-process" (vec))
 
 ;; ============================================================================
 ;; Hooks into higher layers
@@ -219,14 +220,18 @@ Each Emacs session talks to its own remote daemons.")
   "Return a 6-character hash of OBJECT's printed representation."
   (substring (secure-hash 'sha256 (prin1-to-string object)) 0 6))
 
+(defun tramp-rpc--persist-session-prefix (vec)
+  "Return the prefix shared by the daemon session IDs of VEC in this Emacs."
+  (format "%s-%s-"
+          tramp-rpc--session-uuid
+          (tramp-rpc--short-hash (tramp-rpc--connection-key vec))))
+
 (defun tramp-rpc--persist-session-id (vec binary-path)
   "Return the daemon session ID for VEC served by BINARY-PATH.
 A different server build gets a different daemon, so a redeployed binary
 never talks to a daemon speaking an older protocol.  The ID is kept short
 because it ends up in a Unix socket path."
-  (format "%s-%s-%s"
-          tramp-rpc--session-uuid
-          (tramp-rpc--short-hash (tramp-rpc--connection-key vec))
+  (concat (tramp-rpc--persist-session-prefix vec)
           (tramp-rpc--short-hash binary-path)))
 
 (defun tramp-rpc--persist-server-args (vec binary-path)
@@ -1397,7 +1402,8 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
            :stderr stderr-buffer
            :filter #'tramp-rpc--connection-filter))
     (when tramp-rpc-persist-processes
-      (process-put process :tramp-rpc-persistent t))
+      (process-put process :tramp-rpc-persistent t)
+      (process-put process :tramp-rpc-binary-path binary-path))
 
     (condition-case start-error
         (progn
@@ -1595,6 +1601,27 @@ when CALLBACK has already been called."
                                    (finish nil))))
         process))))
 
+(defun tramp-rpc--start-pinned-server-process (vec sudo-password)
+  "Reconnect VEC through the server binary its live processes run under.
+After an upgrade the expected binary differs from the one whose daemon
+still runs VEC's processes, and a daemon of the new binary would not know
+them.  Return the connection, or nil when there is no such binary or it
+is gone or incompatible; the caller then starts the expected binary, and
+that daemon terminates the superseded one on reattach.  SUDO-PASSWORD is
+passed to `tramp-rpc--start-server-process'."
+  (when-let* ((pinned (and tramp-rpc-persist-processes
+                           (tramp-rpc--persist-pinned-binary vec)))
+              ((not (equal pinned (tramp-rpc-deploy-expected-binary-localname)))))
+    (condition-case err
+        (progn
+          (tramp-rpc--cleanup-bootstrap-connection vec)
+          (tramp-rpc--start-server-process vec pinned sudo-password))
+      ((tramp-rpc-server-unavailable tramp-rpc-incompatible-server)
+       (tramp-rpc--debug "pinned server %s on %s unusable: %S"
+                         pinned (tramp-file-name-host vec) err)
+       (tramp-rpc--cleanup-failed-connection vec)
+       nil))))
+
 (defun tramp-rpc--connect (vec)
   "Establish an RPC connection to VEC."
   ;; Ensure ControlMaster directory exists
@@ -1660,12 +1687,13 @@ when CALLBACK has already been called."
     ;; version bump), SSH exits immediately, we catch the error, deploy
     ;; via scpx, and retry.
     (condition-case err
-        (progn
-          ;; Remove bootstrap state left by an earlier deployment before the
-          ;; startup probe begins exchanging MessagePack frames.
-          (tramp-rpc--cleanup-bootstrap-connection vec)
-          (tramp-rpc--start-server-process
-           vec (tramp-rpc-deploy-expected-binary-localname) sudo-password))
+        (or (tramp-rpc--start-pinned-server-process vec sudo-password)
+            (progn
+              ;; Remove bootstrap state left by an earlier deployment before
+              ;; the startup probe begins exchanging MessagePack frames.
+              (tramp-rpc--cleanup-bootstrap-connection vec)
+              (tramp-rpc--start-server-process
+               vec (tramp-rpc-deploy-expected-binary-localname) sudo-password)))
       ((tramp-rpc-server-unavailable tramp-rpc-sudo-auth-rejected)
        ;; Binary missing or sudo rejected the password.  Clean up and deploy.
        (tramp-rpc--cleanup-failed-connection vec)

@@ -308,7 +308,7 @@ The dispatcher exposes these public methods:
 | Process | ~process.close_stdin~ | Close managed process stdin. |
 | Process | ~process.kill~ | Signal a managed process. |
 | Process | ~process.signal~ | Signal a positive OS PID permitted by the server's credentials. |
-| Process | ~process.reattach~ | Resume output of processes from an earlier connection (daemon only). |
+| Process | ~process.reattach~ | Resume output of processes from an earlier connection; terminate superseded daemons of the same session (daemon only). |
 | Process | ~process.ack~ | Acknowledge received pipe output and exits so the daemon can release them (daemon only). |
 | PTY | ~process.start_pty~ | Start a pseudo-terminal process; its output is pushed. |
 | PTY | ~process.write_pty~ | Write pseudo-terminal input. |
@@ -542,6 +542,13 @@ session dies unexpectedly:
 - On reconnect, each process resumes after the last output Emacs
   received, and exits that happened meanwhile are delivered with their
   status.
+
+Each server build gets its own daemon.  While processes started before an
+upgrade are still running, tramp-rpc keeps reconnecting through the binary
+of the daemon that runs them, and switches to the new build once they are
+gone.  When that binary is gone or incompatible, the new build's daemon
+terminates the old daemon and its processes on reconnect, and Emacs
+reports those processes as ended with an unknown status.
 
 A suspended process that is deleted locally is terminated on the remote
 host at the next connection.  PTY processes and explicit disconnects

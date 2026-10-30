@@ -45,6 +45,8 @@
 (declare-function tramp-rpc-protocol-signal-description "tramp-rpc-protocol"
                   (signal &optional os))
 (declare-function tramp-rpc--cached-system-info "tramp-rpc-transport" (vec))
+(declare-function tramp-rpc--persist-session-id "tramp-rpc-transport" (vec binary-path))
+(declare-function tramp-rpc--persist-session-prefix "tramp-rpc-transport" (vec))
 
 ;; ============================================================================
 ;; Process tracking state
@@ -1692,6 +1694,9 @@ disconnect."
 
 (defun tramp-rpc--suspend-relay (local-process info)
   "Detach pipe relay LOCAL-PROCESS with tracking INFO from its dead transport."
+  (when-let* ((transport (plist-get info :connection-process))
+              (binary (process-get transport :tramp-rpc-binary-path)))
+    (process-put local-process :tramp-rpc-binary-path binary))
   (process-put local-process :tramp-rpc-suspended t)
   (process-put local-process :tramp-rpc-write-queue-key nil)
   (puthash local-process (plist-put info :connection-process nil)
@@ -1701,6 +1706,8 @@ disconnect."
   "Route suspended pipe relay LOCAL-PROCESS through CONNECTION."
   (let ((transport (tramp-rpc-connection-process connection)))
     (process-put local-process :tramp-rpc-suspended nil)
+    (process-put local-process :tramp-rpc-binary-path
+                 (process-get transport :tramp-rpc-binary-path))
     (process-put local-process :tramp-rpc-connection connection)
     (process-put local-process :tramp-rpc-connection-process transport)
     (process-put local-process :tramp-rpc-write-queue-key nil)
@@ -1799,15 +1806,62 @@ every process the reattach does not list."
      tramp-rpc--async-processes)
     relays))
 
+(defun tramp-rpc--relay-binary-path (relay)
+  "Return the server binary whose daemon runs RELAY's process, or nil."
+  (let ((transport (plist-get (gethash relay tramp-rpc--async-processes)
+                              :connection-process)))
+    (or (and transport (process-get transport :tramp-rpc-binary-path))
+        (process-get relay :tramp-rpc-binary-path))))
+
+(defun tramp-rpc--persist-pinned-binary (vec)
+  "Return the server binary VEC must reconnect through, or nil.
+This is the binary of the daemon running VEC's suspended relays.  Only
+that daemon knows their processes, so VEC keeps using it until they are
+gone, even when a newer binary has been deployed meanwhile."
+  (let ((key (tramp-rpc--connection-key vec)))
+    (catch 'found
+      (maphash
+       (lambda (relay info)
+         (when-let* (((process-live-p relay))
+                     ((equal (tramp-rpc--connection-key (plist-get info :vec)) key))
+                     ((or (process-get relay :tramp-rpc-suspended)
+                          (tramp-rpc--persistent-transport-p
+                           (plist-get info :connection-process))))
+                     (binary (tramp-rpc--relay-binary-path relay)))
+           (throw 'found binary)))
+       tramp-rpc--async-processes)
+      nil)))
+
+(defun tramp-rpc--report-missing-relay (vec relay binary fresh superseded)
+  "Report that the daemon behind VEC does not know RELAY's process.
+BINARY is the server binary of the daemon that ran it.  FRESH means the
+daemon started after the process; SUPERSEDED lists the session IDs of
+daemons it terminated."
+  (message
+   (cond ((and binary
+               (member (tramp-rpc--persist-session-id vec binary) superseded))
+          "tramp-rpc: %s was terminated with its superseded remote daemon; its exit status is unknown")
+         (fresh
+          "tramp-rpc: %s is unknown to a newly started remote daemon; its exit status is unknown")
+         (t
+          "tramp-rpc: %s is no longer known to the remote daemon; its exit status is unknown"))
+   (process-name relay)))
+
 (defun tramp-rpc--reattach-persisted-processes (vec connection)
   "Reconcile the daemon behind new CONNECTION with VEC's pipe relays.
 Run from `tramp-rpc-connection-established-functions'.  Relays whose
-process the daemon no longer knows get an unknown exit status.  When the
-request fails the relays stay suspended and reconnection is retried."
+process the daemon does not know get an unknown exit status.  Other
+daemons of VEC in this Emacs, such as one of an older server build, are
+superseded: nothing reaches their processes any more, so the daemon
+terminates them.  When the request fails the relays stay suspended and
+reconnection is retried."
   (when (tramp-rpc--persistent-transport-p
          (tramp-rpc-connection-process connection))
-    (let ((relays (tramp-rpc--relays-to-reattach
-                   vec (tramp-rpc-connection-process connection))))
+    (let* ((relays (tramp-rpc--relays-to-reattach
+                    vec (tramp-rpc-connection-process connection)))
+           (binaries (mapcar (lambda (relay)
+                               (cons relay (tramp-rpc--relay-binary-path relay)))
+                             relays)))
       ;; Replayed output follows the response; route it to the relays first.
       (dolist (relay relays)
         (tramp-rpc--attach-relay relay connection))
@@ -1820,16 +1874,23 @@ request fails the relays stay suspended and reconnection is retried."
                                              :last-seq)
                                             0))))
                           relays))
-                 (result (tramp-rpc--call vec "process.reattach"
-                                          `((processes . ,(vconcat entries)))
-                                          connection))
-                 (missing (append (alist-get 'missing result) nil)))
+                 (result (tramp-rpc--call
+                          vec "process.reattach"
+                          `((processes . ,(vconcat entries))
+                            (supersedes . ,(tramp-rpc--persist-session-prefix vec)))
+                          connection))
+                 (missing (append (alist-get 'missing result) nil))
+                 (fresh (eq (alist-get 'fresh result) t))
+                 (superseded (append (alist-get 'superseded result) nil)))
             (tramp-rpc--persist-cancel-reconnect vec)
+            (when superseded
+              (message "tramp-rpc: terminated %d superseded daemon(s) on %s and their processes"
+                       (length superseded) (tramp-file-name-host vec)))
             (dolist (relay relays)
               (let ((pid (process-get relay :tramp-rpc-pid)))
                 (when (memql pid missing)
-                  (message "tramp-rpc: %s ended while disconnected; its exit status is unknown"
-                           (process-name relay))
+                  (tramp-rpc--report-missing-relay
+                   vec relay (alist-get relay binaries) fresh superseded)
                   (tramp-rpc--queue-process-exit relay nil)))))
         ((error quit)
          (dolist (relay relays)

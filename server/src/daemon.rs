@@ -149,6 +149,91 @@ pub async fn shutdown_handler() -> HandlerResult {
     Ok(rmpv::Value::Boolean(true))
 }
 
+// --- Superseded daemons -----------------------------------------------------
+
+/// This daemon's session ID, set once in daemon mode.
+static SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Terminate every other live daemon whose session ID starts with PREFIX.
+///
+/// The client calls this when it settles on this daemon: a daemon of the
+/// same client session and connection that it no longer talks to, typically
+/// one served by an older server build, has processes no client can reach.
+/// PREFIX must be a prefix of this daemon's own session ID.  Returns the
+/// session IDs that were signalled.
+pub fn terminate_superseded(prefix: &str) -> Result<Vec<String>, RpcError> {
+    let Some(own) = SESSION_ID.get() else {
+        return Err(RpcError::invalid_params(
+            "superseding daemons requires a persistent server",
+        ));
+    };
+    if prefix.is_empty() || !own.starts_with(prefix) {
+        return Err(RpcError::invalid_params(format!(
+            "{prefix:?} is not a prefix of this daemon's session"
+        )));
+    }
+    Ok(terminate_siblings(&daemon_dir(), prefix, own))
+}
+
+/// Send SIGTERM to the daemons in DIR whose session starts with PREFIX,
+/// except OWN.  SIGTERM makes a daemon terminate its processes and exit.
+///
+/// A daemon counts as live only while it holds its session lock; its PID file
+/// is written after the lock is taken.  Where `/proc` exists the PID must
+/// also still run `--daemon SESSION`, so a recycled PID is left alone.
+fn terminate_siblings(dir: &Path, prefix: &str, own: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut terminated = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(session) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".pid"))
+            .filter(|session| session.starts_with(prefix) && *session != own)
+        else {
+            continue;
+        };
+        let Ok(lock) = std::fs::File::open(dir.join(format!("{session}.lock"))) else {
+            continue;
+        };
+        // SAFETY: flock on a descriptor owned by LOCK.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            continue;
+        }
+        let Some(pid) = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+            .filter(|pid| *pid > 1)
+        else {
+            continue;
+        };
+        if Path::new("/proc/self").exists() && !runs_daemon(pid, session) {
+            continue;
+        }
+        daemon_log!("terminating superseded daemon session={session} pid={pid}");
+        if nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .is_ok()
+        {
+            terminated.push(session.to_string());
+        }
+    }
+    terminated.sort();
+    terminated
+}
+
+fn runs_daemon(pid: i32, session: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+        let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+        args.windows(2)
+            .any(|pair| pair[0] == b"--daemon" && pair[1] == session.as_bytes())
+    })
+}
+
 // --- Arguments and paths ----------------------------------------------------
 
 struct Options {
@@ -428,6 +513,7 @@ async fn run_daemon(options: Options) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let _ = SESSION_ID.set(session_id.to_string());
     PERSIST_PROCESSES.store(true, Ordering::Release);
     tokio::spawn(run_sender());
     daemon_log!(
@@ -635,6 +721,67 @@ mod tests {
         assert_eq!(options.ready_fd, Some(7));
         assert!(parse_options(&args(&["sid", "--idle-timeout"])).is_none());
         assert!(parse_options(&args(&["sid", "--bogus", "1"])).is_none());
+    }
+
+    fn hold_lock(dir: &Path, session: &str) -> std::fs::File {
+        let file = std::fs::File::create(dir.join(format!("{session}.lock"))).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn terminate_siblings_signals_only_live_daemons_of_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in daemon whose command line names its session.
+        let spawn = |session: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do sleep 1; done", "--daemon", session])
+                .spawn()
+                .unwrap()
+        };
+        let mut sibling = spawn("pfx-old");
+        let mut other = spawn("other-old");
+        let mut unlocked = spawn("pfx-dead");
+        for (session, child) in [
+            ("pfx-old", &sibling),
+            ("other-old", &other),
+            ("pfx-dead", &unlocked),
+            ("pfx-own", &sibling),
+        ] {
+            std::fs::write(
+                dir.path().join(format!("{session}.pid")),
+                format!("{}\n", child.id()),
+            )
+            .unwrap();
+        }
+        let _locks = [
+            hold_lock(dir.path(), "pfx-old"),
+            hold_lock(dir.path(), "other-old"),
+            hold_lock(dir.path(), "pfx-own"),
+        ];
+        std::fs::File::create(dir.path().join("pfx-dead.lock")).unwrap();
+
+        let terminated = terminate_siblings(dir.path(), "pfx-", "pfx-own");
+        assert_eq!(terminated, vec!["pfx-old".to_string()]);
+        let status = sibling.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGTERM)
+        );
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(unlocked.try_wait().unwrap().is_none());
+        let _ = other.kill();
+        let _ = unlocked.kill();
+        let _ = other.wait();
+        let _ = unlocked.wait();
+    }
+
+    #[test]
+    fn terminate_superseded_requires_daemon_mode() {
+        assert!(terminate_superseded("pfx-").is_err());
     }
 
     #[test]

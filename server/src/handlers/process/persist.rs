@@ -43,6 +43,9 @@ pub(crate) static PERSIST_PROCESSES: AtomicBool = AtomicBool::new(false);
 /// push stops reading.
 const PENDING_CAP_BYTES: usize = 16 * 1024 * 1024;
 
+/// Set by the first `process.reattach` this daemon serves.
+static REATTACHED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn enabled() -> bool {
     PERSIST_PROCESSES.load(Ordering::Acquire)
 }
@@ -353,7 +356,13 @@ pub async fn ack(params: Value) -> HandlerResult {
 /// have no client handle any more: running ones are terminated and exit
 /// records are dropped.
 ///
-/// Returns `{missing: [pid]}`: listed PIDs the server no longer knows.
+/// With `supersedes: PREFIX` every other live daemon whose session starts
+/// with PREFIX is terminated (see [`crate::daemon::terminate_superseded`]).
+///
+/// Returns `{missing: [pid], fresh: bool, superseded: [session]}`.
+/// `missing` lists PIDs the server does not know.  `fresh` is true on the
+/// first reattach this daemon serves: it started after the client's
+/// processes, so it never knew them, rather than having forgotten an exit.
 /// Pending output is delivered after the response is written.
 pub async fn reattach(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
@@ -366,6 +375,8 @@ pub async fn reattach(params: Value) -> HandlerResult {
     struct Params {
         #[serde(default)]
         processes: Vec<Entry>,
+        #[serde(default)]
+        supersedes: Option<String>,
     }
 
     if !enabled() {
@@ -374,6 +385,11 @@ pub async fn reattach(params: Value) -> HandlerResult {
         ));
     }
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let superseded = match &params.supersedes {
+        Some(prefix) => crate::daemon::terminate_superseded(prefix)?,
+        None => Vec::new(),
+    };
+    let fresh = !REATTACHED.swap(true, Ordering::AcqRel);
     let wanted: HashMap<u32, u64> = params
         .processes
         .iter()
@@ -406,7 +422,7 @@ pub async fn reattach(params: Value) -> HandlerResult {
         .collect();
 
     crate::daemon::daemon_log!(
-        "process.reattach: listed={} missing={} orphans={orphans:?}",
+        "process.reattach: listed={} missing={} fresh={fresh} orphans={orphans:?} superseded={superseded:?}",
         wanted.len(),
         missing.len()
     );
@@ -416,7 +432,9 @@ pub async fn reattach(params: Value) -> HandlerResult {
     }
 
     Ok(msgpack_map! {
-        "missing" => Value::Array(missing)
+        "missing" => Value::Array(missing),
+        "fresh" => Value::Boolean(fresh),
+        "superseded" => Value::Array(superseded.into_iter().map(Value::from).collect())
     })
 }
 
