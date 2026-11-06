@@ -584,7 +584,10 @@ pub async fn start(params: Value) -> HandlerResult {
     // between insertion and disarming, so cancellation cannot strand the child.
     process_group.disarm();
     persist::register(pid);
-    crate::daemon::daemon_log!("process.start: pid={pid} cmd={}", params.cmd);
+    crate::daemon::daemon_log!(
+        "process.start: pid={pid} os_pid={child_pid} cmd={}",
+        params.cmd
+    );
 
     Ok(msgpack_map! {
         "pid" => pid
@@ -923,6 +926,7 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
     }
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    crate::daemon::daemon_log!("process.close_stdin: pid={}", params.pid);
 
     let stdin = {
         let processes = get_process_map().lock().await;
@@ -1064,6 +1068,9 @@ pub(super) async fn terminate_pipe_process(
         // The direct child may already have exited while a TERM-ignoring
         // descendant remains in its process group.  Cleanup must therefore
         // escalate based on the group, not only on the direct child's wait.
+        crate::daemon::daemon_log!(
+            "pid={pid} survived signal {signal}; sending SIGKILL to its process group"
+        );
         require_process_group_signal(signal_process_group(os_pid, libc::SIGKILL), "send SIGKILL")?;
     }
     if reap.is_none() && escalate {
@@ -1128,6 +1135,7 @@ pub(super) async fn discard_pipe_process(pid: u32) {
     if let Some(push) = push {
         stop_output_push(push).await;
     }
+    crate::daemon::daemon_log!("discarding pid={pid}: no client holds it");
     if terminate_pipe_process(pid, libc::SIGTERM, true)
         .await
         .is_ok()
@@ -1144,6 +1152,9 @@ pub async fn kill(params: Value) -> HandlerResult {
         /// Signal to send (default: SIGTERM)
         #[serde(default = "default_signal")]
         signal: SignalCode,
+        /// Why the client sends it; only logged.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     fn default_signal() -> SignalCode {
@@ -1152,6 +1163,11 @@ pub async fn kill(params: Value) -> HandlerResult {
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let signal = params.signal.resolve()?;
+    crate::daemon::daemon_log!(
+        "process.kill: pid={} signal={signal} reason={}",
+        params.pid,
+        params.reason.as_deref().unwrap_or("-")
+    );
     // The output push owns the read loop.  Stop it before destructive
     // SIGKILL so it cannot race registry removal or consume final output.
     let (push, shared_exit_status) = {
@@ -1207,6 +1223,9 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
     struct Params {
         pid: u32,
         signal: SignalCode,
+        /// Why the client sends it; only logged.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -1214,6 +1233,11 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
         return Err(RpcError::invalid_params("PID must be greater than zero"));
     }
     let signal = params.signal.resolve()?;
+    crate::daemon::daemon_log!(
+        "process.signal: os_pid={} signal={signal} reason={}",
+        params.pid,
+        params.reason.as_deref().unwrap_or("-")
+    );
     signal_process(params.pid, signal)
         .map_err(|error| RpcError::process_error(format!("Failed to signal process: {error}")))?;
     Ok(Value::Boolean(true))

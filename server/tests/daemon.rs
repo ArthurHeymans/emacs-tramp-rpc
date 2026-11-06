@@ -552,6 +552,47 @@ fn shutdown_terminates_processes_and_removes_the_socket() {
 }
 
 #[test]
+fn kills_are_logged_with_reason_and_exit_signal() {
+    let home = Home::new();
+    let sid = "killog";
+    let mut client = Client::connect(&home, sid);
+    client.call("system.info", Value::Nil);
+    let pid = start(&mut client, "sleep 30");
+    client.call(
+        "process.kill",
+        map(&[
+            ("pid", pid.into()),
+            ("signal", 9.into()),
+            ("reason", "relay deleted; command kill-buffer".into()),
+        ]),
+    );
+    client.until_exit(pid).expect("exit notification");
+    let log = home.log(sid);
+    assert!(
+        log.contains(&format!("process.start: pid={pid} os_pid=")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "process.kill: pid={pid} signal=9 reason=relay deleted; command kill-buffer"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("process.exit: pid={pid} signal=9")),
+        "{log}"
+    );
+
+    let other = start(&mut client, "exit 3");
+    client.until_exit(other).expect("exit notification");
+    let log = home.log(sid);
+    assert!(
+        log.contains(&format!("process.exit: pid={other} code=3")),
+        "{log}"
+    );
+}
+
+#[test]
 fn sigterm_exits_cleanly() {
     let home = Home::new();
     let sid = "sigterm";

@@ -45,6 +45,7 @@
 (declare-function tramp-rpc-file-name-p "tramp-rpc")
 (declare-function tramp-rpc--forget-managed-process "tramp-rpc-process" (process))
 (declare-function tramp-rpc--persist-resume "tramp-rpc-process" (process))
+(declare-function tramp-rpc--signal-reason "tramp-rpc-process" (trigger &optional process))
 
 ;; Variables from tramp-rpc.el / tramp-rpc-process.el
 
@@ -230,24 +231,27 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
               (when rpc-process
                 (tramp-rpc--persist-resume rpc-process)
                 (setq connection (process-get rpc-process :tramp-rpc-connection)))
-              (cond
-               ;; A numeric PID names an arbitrary remote OS process, not an
-               ;; entry in the RPC server's managed-process registry.
-               ((not rpc-process)
-                (tramp-rpc--call vec "process.signal"
-                                 `((pid . ,pid) (signal . ,sigcode))))
-               ;; Use PTY kill for PTY processes, regular kill for pipes.
-               ((process-get rpc-process :tramp-rpc-pty)
-                (tramp-rpc--call vec "process.kill_pty"
-                                 (append `((pid . ,pid) (signal . ,sigcode))
-                                         (when current-group
-                                           `((group . ,(if (eq current-group 'lambda)
-                                                           "foreground_unless_leader"
-                                                         "foreground")))))
-                                 connection))
-               (t
-                (tramp-rpc--kill-remote-process
-                 vec pid sigcode connection)))
+              (let ((reason (tramp-rpc--signal-reason "signal-process" rpc-process)))
+                (cond
+                 ;; A numeric PID names an arbitrary remote OS process, not an
+                 ;; entry in the RPC server's managed-process registry.
+                 ((not rpc-process)
+                  (tramp-rpc--call vec "process.signal"
+                                   `((pid . ,pid) (signal . ,sigcode)
+                                     (reason . ,reason))))
+                 ;; Use PTY kill for PTY processes, regular kill for pipes.
+                 ((process-get rpc-process :tramp-rpc-pty)
+                  (tramp-rpc--call vec "process.kill_pty"
+                                   (append `((pid . ,pid) (signal . ,sigcode)
+                                             (reason . ,reason))
+                                           (when current-group
+                                             `((group . ,(if (eq current-group 'lambda)
+                                                             "foreground_unless_leader"
+                                                           "foreground")))))
+                                   connection))
+                 (t
+                  (tramp-rpc--kill-remote-process
+                   vec pid sigcode connection reason))))
               0) ; Return 0 for success.
           (error
            (message "tramp-rpc: Error signaling process: %s" err)

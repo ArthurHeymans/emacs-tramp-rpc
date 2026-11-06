@@ -306,7 +306,7 @@ The dispatcher exposes these public methods:
 | Process | ~process.start~ | Start a managed pipe process; its output is pushed. |
 | Process | ~process.write~ | Write to managed process stdin. |
 | Process | ~process.close_stdin~ | Close managed process stdin. |
-| Process | ~process.kill~ | Signal a managed process. |
+| Process | ~process.kill~ | Signal a managed process; an optional ~reason~ is written to the daemon log. |
 | Process | ~process.signal~ | Signal a positive OS PID permitted by the server's credentials. |
 | Process | ~process.reattach~ | Resume output of processes from an earlier connection; terminate superseded daemons of the same session (daemon only). |
 | Process | ~process.ack~ | Acknowledge received pipe output and exits so the daemon can release them (daemon only). |
@@ -559,7 +559,11 @@ daemon that Emacs never returns to exits after
 its last process is gone.
 
 Daemon state lives in =~/.cache/emacs/tramp-rpc/daemons/= on the remote
-host; =<session>.log= records connections, process starts and exits.  The
+host; =<session>.log= records connections, process starts (with the OS
+PID) and exits (exit code or signal), and every kill or signal request with
+its reason.  For a process ended from Emacs the reason names the Lisp code
+that asked, such as =relay ended in Emacs; relay NAME; callers delete-process
+< acp-shutdown < ...; command kill-buffer=.  The
 socket path must fit the platform's Unix socket limit (about 100 bytes), so
 a very long remote =$HOME= prevents persistence.
 

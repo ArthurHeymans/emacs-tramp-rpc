@@ -485,12 +485,44 @@ PID is the remote process ID."
        (unless (equal (tramp-rpc--process-error-kind err) "not_found")
          (signal (car err) (cdr err)))))))
 
-(defun tramp-rpc--kill-remote-process (vec pid &optional signal connection)
-  "Send SIGNAL to remote process PID on VEC through CONNECTION."
+(defconst tramp-rpc--signal-reason-callers 6
+  "How many Lisp callers `tramp-rpc--signal-reason' records.")
+
+(defun tramp-rpc--signal-reason (trigger &optional process)
+  "Describe for the remote daemon log why a signal is sent.
+TRIGGER names the tramp-rpc code path and PROCESS the local relay.  The
+nearest Lisp callers outside TRAMP name what asked for it: a relay's
+sentinel runs inside the `delete-process' that ended it, so they include
+the code that deleted the relay."
+  (let (callers)
+    (mapbacktrace
+     (lambda (evald fun _args _flags)
+       (when (and evald (symbolp fun)
+                  (length< callers tramp-rpc--signal-reason-callers)
+                  (not (memq fun '(mapbacktrace funcall apply)))
+                  (not (string-prefix-p "tramp-" (symbol-name fun))))
+         (push fun callers))))
+    (mapconcat
+     #'identity
+     (delq nil
+           (list trigger
+                 (and (processp process)
+                      (format "relay %s" (process-name process)))
+                 (and callers
+                      (format "callers %s"
+                              (mapconcat #'symbol-name (nreverse callers) " < ")))
+                 (and this-command (format "command %s" this-command))))
+     "; ")))
+
+(defun tramp-rpc--kill-remote-process (vec pid &optional signal connection reason)
+  "Send SIGNAL to remote process PID on VEC through CONNECTION.
+REASON, a string from `tramp-rpc--signal-reason', is recorded in the
+remote daemon log."
   (tramp-rpc--call vec "process.kill"
                    `((pid . ,pid)
-                     (signal . ,(or signal 15)))
-                   connection)) ; SIGTERM
+                     (signal . ,(or signal 15))
+                     ,@(when reason `((reason . ,reason))))
+                   connection))
 
 ;; ============================================================================
 ;; Server-pushed Process Output (for LSP and interactive processes)
@@ -715,7 +747,8 @@ EVENT is the process event string."
         (when (and kill-remote vec pid)
           (tramp-rpc--best-effort
             (tramp-rpc--kill-remote-process
-             vec pid 9 (process-get proc :tramp-rpc-connection)))))
+             vec pid 9 (process-get proc :tramp-rpc-connection)
+             (tramp-rpc--signal-reason "relay ended in Emacs" proc)))))
       (when-let* ((stderr-process (plist-get info :stderr-process)))
         (when (process-live-p stderr-process)
           (tramp-rpc--best-effort (delete-process stderr-process))))
@@ -1004,7 +1037,8 @@ Resolves program path and loads direnv environment from working directory."
                        (lambda ()
                          (tramp-rpc--best-effort
                            (tramp-rpc--kill-remote-process
-                            v remote-pid 9 connection)))))
+                            v remote-pid 9 connection
+                            (tramp-rpc--signal-reason "local relay setup failed"))))))
                      (local-process (car relays))
                      (stderr-process (cdr relays)))
 
@@ -1036,7 +1070,9 @@ Resolves program path and loads direnv environment from working directory."
                          (set-process-sentinel relay #'ignore)
                          (tramp-rpc--best-effort (delete-process relay))))
                      (tramp-rpc--best-effort
-                       (tramp-rpc--kill-remote-process v remote-pid 9 connection))
+                       (tramp-rpc--kill-remote-process
+                        v remote-pid 9 connection
+                        (tramp-rpc--signal-reason "sudo password write failed")))
                      (signal (car err) (cdr err)))))
                 (process-put local-process 'tramp-vector v)
                 (process-put local-process 'remote-command orig-command)
@@ -1384,7 +1420,9 @@ EVENT is the process event string."
         (when (and kill-remote (plist-get info :vec) (plist-get info :pid))
           (tramp-rpc--best-effort
             (tramp-rpc--call (plist-get info :vec) "process.kill_pty"
-                             `((pid . ,(plist-get info :pid)) (signal . 9))
+                             `((pid . ,(plist-get info :pid)) (signal . 9)
+                               (reason . ,(tramp-rpc--signal-reason
+                                           "PTY relay ended in Emacs" process)))
                              (process-get process :tramp-rpc-connection)))))
       (tramp-rpc--call-user-sentinel-once
        process (process-get process :tramp-rpc-user-sentinel)
@@ -1535,7 +1573,8 @@ WINDOWS is the list of windows displaying the process buffer."
   "Terminate remote PTYs for VEC and CONNECTION-PROCESS using CONNECTION.
 Collect targets before issuing RPCs because processing a response may run
 callbacks that mutate the process registry."
-  (let (targets)
+  (let ((reason (tramp-rpc--signal-reason "connection cleanup"))
+        targets)
     (maphash
      (lambda (_local-process info)
        (when (and (plist-get info :rpc-pty)
@@ -1547,7 +1586,8 @@ callbacks that mutate the process registry."
     (dolist (target targets)
       (tramp-rpc--best-effort
         (tramp-rpc--call (car target) "process.kill_pty"
-                         `((pid . ,(cdr target)) (signal . 9)) connection)))))
+                         `((pid . ,(cdr target)) (signal . 9) (reason . ,reason))
+                         connection)))))
 
 (defun tramp-rpc--cleanup-pty-processes (&optional vec connection-process remote-cleanup)
   "Clean up PTY processes for VEC and CONNECTION-PROCESS.
@@ -1609,7 +1649,8 @@ generation.  With VEC nil, remove all queues."
   "Terminate remote pipe processes for VEC and CONNECTION-PROCESS.
 CONNECTION is the captured transport generation and remains usable after that
 generation has been detached from global connection lookup."
-  (let (targets)
+  (let ((reason (tramp-rpc--signal-reason "connection cleanup"))
+        targets)
     (maphash
      (lambda (_local-process info)
        (when (and (equal (tramp-rpc--connection-key (plist-get info :vec))
@@ -1619,8 +1660,8 @@ generation has been detached from global connection lookup."
      tramp-rpc--async-processes)
     (dolist (target targets)
       (tramp-rpc--best-effort
-        (tramp-rpc--call (car target) "process.kill"
-                         `((pid . ,(cdr target)) (signal . 9)) connection)))))
+        (tramp-rpc--kill-remote-process
+         (car target) (cdr target) 9 connection reason)))))
 
 (defun tramp-rpc--cleanup-async-processes (&optional vec connection-process remote-cleanup)
   "Clean up async processes for VEC and CONNECTION-PROCESS.

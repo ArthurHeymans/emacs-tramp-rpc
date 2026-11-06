@@ -129,6 +129,26 @@ pub(super) async fn send_process_notification(method: &str, params: Value) -> Re
     write_notification(&writer, method, params).await
 }
 
+/// STATUS as `code=N`, `signal=N`, or `status=unknown` for the daemon log.
+pub(super) fn describe_exit(status: Option<ExitStatus>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        Some(status) => match (status.code(), status.signal()) {
+            (Some(code), _) => format!("code={code}"),
+            (None, Some(signal)) => format!(
+                "signal={signal}{}",
+                if status.core_dumped() {
+                    " core_dumped"
+                } else {
+                    ""
+                }
+            ),
+            (None, None) => format!("status={status}"),
+        },
+        None => "status=unknown".to_string(),
+    }
+}
+
 pub(super) fn exit_params(pid: u32, status: Option<ExitStatus>) -> Value {
     let mut pairs = vec![(Value::String("pid".into()), Value::from(pid))];
     pairs.extend(exit_fields(status));
@@ -138,10 +158,7 @@ pub(super) fn exit_params(pid: u32, status: Option<ExitStatus>) -> Value {
 /// Send the terminal `process.exit` notification for PID.
 /// STATUS is `None` when the remote status is unknown.
 pub(super) async fn send_exit_notification(pid: u32, status: Option<ExitStatus>) {
-    crate::daemon::daemon_log!(
-        "process.exit: pid={pid} code={:?}",
-        status.and_then(|s| s.code())
-    );
+    crate::daemon::daemon_log!("process.exit: pid={pid} {}", describe_exit(status));
     let _ = send_process_notification("process.exit", exit_params(pid, status)).await;
 }
 
@@ -257,10 +274,7 @@ async fn persistent_pipe_push(
             log.push(result.stdout, result.stderr);
         }
         if result.exited {
-            crate::daemon::daemon_log!(
-                "process.exit: pid={pid} code={:?}",
-                result.exit.and_then(|s| s.code())
-            );
+            crate::daemon::daemon_log!("process.exit: pid={pid} {}", describe_exit(result.exit));
             log.finish(result.exit);
         }
         if !idle || result.exited {
@@ -362,6 +376,18 @@ pub async fn start_output_push(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn describe_exit_names_code_or_signal() {
+        assert_eq!(describe_exit(Some(ExitStatus::from_raw(3 << 8))), "code=3");
+        assert_eq!(describe_exit(Some(ExitStatus::from_raw(9))), "signal=9");
+        assert_eq!(
+            describe_exit(Some(ExitStatus::from_raw(11 | 0x80))),
+            "signal=11 core_dumped"
+        );
+        assert_eq!(describe_exit(None), "status=unknown");
+    }
 
     #[tokio::test]
     async fn idle_push_backs_off_and_stop_wakes_it() {

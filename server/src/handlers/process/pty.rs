@@ -1003,6 +1003,9 @@ pub async fn kill_pty(params: Value) -> HandlerResult {
         signal: SignalCode,
         #[serde(default)]
         group: Option<String>,
+        /// Why the client sends it; only logged.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     fn default_pty_signal() -> SignalCode {
@@ -1011,6 +1014,12 @@ pub async fn kill_pty(params: Value) -> HandlerResult {
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let signal = params.signal.resolve()?;
+    crate::daemon::daemon_log!(
+        "process.kill_pty: pid={} signal={signal} group={} reason={}",
+        params.pid,
+        params.group.as_deref().unwrap_or("-"),
+        params.reason.as_deref().unwrap_or("-")
+    );
     if let Some(group) = params.group {
         let skip_leader = match group.as_str() {
             "foreground" => false,

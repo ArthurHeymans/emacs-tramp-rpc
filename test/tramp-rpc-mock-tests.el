@@ -2386,7 +2386,7 @@ direct property test would miss it."
                      (lambda (process)
                        (if (memq process (list pipe pty)) 'exit 'open)))
                     ((symbol-function 'tramp-rpc--kill-remote-process)
-                     (lambda (_vec _pid &optional _signal captured)
+                     (lambda (_vec _pid &optional _signal captured _reason)
                        (setq pipe-connection captured)))
                     ((symbol-function 'tramp-rpc--call)
                      (lambda (_vec method _params &optional captured)
@@ -2423,7 +2423,7 @@ direct property test would miss it."
                      (lambda (process)
                        (if (eq process failed) 'exit 'open)))
                     ((symbol-function 'tramp-rpc--kill-remote-process)
-                     (lambda (_vec pid &optional _signal _connection)
+                     (lambda (_vec pid &optional _signal _connection _reason)
                        (push pid killed-pids))))
             (tramp-rpc--pipe-process-sentinel failed "killed\n"))
           (should (equal killed-pids '(41)))
@@ -8214,7 +8214,7 @@ discard it for being unreadable."
         captured)
     (unwind-protect
         (cl-letf (((symbol-function 'tramp-rpc--kill-remote-process)
-                   (lambda (_vec pid signal &optional _connection)
+                   (lambda (_vec pid signal &optional _connection _reason)
                      (push (list pid signal) captured))))
           (process-put process :tramp-rpc-vec
                        (tramp-dissect-file-name "/rpc:host:/"))
@@ -8238,7 +8238,7 @@ discard it for being unreadable."
         (cl-letf (((symbol-function 'tramp-rpc--get-connection)
                    (lambda (_vec) replacement-connection))
                   ((symbol-function 'tramp-rpc--kill-remote-process)
-                   (lambda (vec pid signal &optional connection)
+                   (lambda (vec pid signal &optional connection _reason)
                      (setq captured (list 'pipe vec pid signal connection))))
                   ((symbol-function 'tramp-rpc--call)
                    (lambda (vec method params &optional connection)
@@ -8744,7 +8744,7 @@ This matches tramp-sh and upstream `tramp-test28-process-file', which requires
          (kills nil))
     (unwind-protect
         (cl-letf (((symbol-function 'tramp-rpc--kill-remote-process)
-                   (lambda (_vec pid signal &optional _connection)
+                   (lambda (_vec pid signal &optional _connection _reason)
                      (push (list pid signal) kills))))
           (puthash proc (list :vec vec :pid 4242) tramp-rpc--async-processes)
           (tramp-rpc--install-own-sentinel proc #'tramp-rpc--pipe-relay-sentinel)
@@ -9706,6 +9706,54 @@ non-persistent transport are not the daemon's to keep."
             (should (equal (plist-get (gethash relay tramp-rpc--async-processes)
                                       :pending-exit)
                            '(exit -1 nil)))))))))
+
+;; Kill and signal requests carry a reason for the remote daemon log.
+
+(ert-deftest tramp-rpc-mock-test-signal-reason-names-relay-callers-and-command ()
+  "The reason names the trigger, the relay, non-TRAMP callers and the command."
+  (tramp-rpc-mock-test--with-persist ((relay "reason-relay"))
+    (cl-letf (((symbol-function 'rpc-mock-reason-outer)
+               (lambda () (rpc-mock-reason-inner)))
+              ((symbol-function 'rpc-mock-reason-inner)
+               (lambda () (tramp-rpc--signal-reason "relay ended in Emacs" relay))))
+      (let ((this-command 'kill-buffer))
+        (should (string-match-p
+                 (concat "\\`relay ended in Emacs; relay reason-relay; "
+                         "callers rpc-mock-reason-inner < rpc-mock-reason-outer\\b.*"
+                         "; command kill-buffer\\'")
+                 (rpc-mock-reason-outer))))
+      (let ((this-command nil))
+        (should-not (string-match-p "command" (rpc-mock-reason-outer)))
+        (should (string-prefix-p "connection cleanup"
+                                 (tramp-rpc--signal-reason "connection cleanup")))))))
+
+(ert-deftest tramp-rpc-mock-test-deleting-relay-logs-who-deleted-it ()
+  "Deleting a relay sends SIGKILL with the Lisp code that deleted it."
+  (tramp-rpc-mock-test--with-persist ((transport "reason-transport")
+                                      (relay "reason-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:reason:/tmp/"))
+           (conn (tramp-rpc-mock-test--transport transport vec nil t))
+           calls)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (process-put relay :tramp-rpc-connection conn)
+      (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method params &optional _connection)
+                   (push (cons method params) calls)
+                   t))
+                ((symbol-function 'rpc-mock-agent-shutdown)
+                 (lambda (process) (delete-process process))))
+        (let ((this-command 'kill-buffer))
+          (rpc-mock-agent-shutdown relay)))
+      (let ((kill (assoc "process.kill" calls)))
+        (should kill)
+        (should (equal (alist-get 'pid (cdr kill)) 7))
+        (should (equal (alist-get 'signal (cdr kill)) 9))
+        (should (string-match-p
+                 (concat "\\`relay ended in Emacs; relay reason-relay; "
+                         "callers delete-process < rpc-mock-agent-shutdown\\b.*"
+                         "; command kill-buffer\\'")
+                 (alist-get 'reason (cdr kill))))))))
 
 (ert-deftest tramp-rpc-mock-test-persist-reattach-failure-stays-suspended ()
   "A failed reattach leaves relays suspended and retries later."
