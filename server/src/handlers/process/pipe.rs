@@ -1122,8 +1122,9 @@ pub(super) async fn terminate_pipe_process(
 }
 
 /// Terminate PID and drop it without reporting its exit: no client holds a
-/// handle to it any more.
-pub(super) async fn discard_pipe_process(pid: u32) {
+/// handle to it any more.  REASON is why the client deleted its handle, when
+/// it told us.
+pub(super) async fn discard_pipe_process(pid: u32, reason: Option<String>) {
     let push = get_process_map()
         .lock()
         .await
@@ -1135,7 +1136,12 @@ pub(super) async fn discard_pipe_process(pid: u32) {
     if let Some(push) = push {
         stop_output_push(push).await;
     }
-    crate::daemon::daemon_log!("discarding pid={pid}: no client holds it");
+    match reason {
+        Some(reason) => {
+            crate::daemon::daemon_log!("discarding pid={pid}: no client holds it; reason={reason}")
+        }
+        None => crate::daemon::daemon_log!("discarding pid={pid}: no client holds it"),
+    }
     if terminate_pipe_process(pid, libc::SIGTERM, true)
         .await
         .is_ok()

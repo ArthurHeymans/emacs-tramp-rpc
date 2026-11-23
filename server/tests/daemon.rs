@@ -447,6 +447,49 @@ fn unlisted_processes_are_terminated_on_reattach() {
 }
 
 #[test]
+fn discarded_processes_are_logged_with_the_client_reason() {
+    let home = Home::new();
+    let sid = "discarded";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    let explained = start(&mut first, "sleep 30");
+    let unexplained = start(&mut first, "sleep 30");
+    first.kill();
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    second.call(
+        "process.reattach",
+        map(&[
+            ("processes", Value::Array(Vec::new())),
+            (
+                "discarded",
+                Value::Array(vec![map(&[
+                    ("pid", explained.into()),
+                    ("reason", "relay ended in Emacs; command kill-buffer".into()),
+                ])]),
+            ),
+        ]),
+    );
+    wait_for("both discards", || {
+        home.log(sid).matches("discarding pid=").count() == 2
+    });
+    let log = home.log(sid);
+    assert!(
+        log.contains(&format!(
+            "discarding pid={explained}: no client holds it; reason=relay ended in Emacs; command kill-buffer"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "discarding pid={unexplained}: no client holds it\n"
+        )),
+        "{log}"
+    );
+}
+
+#[test]
 fn only_the_first_reattach_is_fresh() {
     let home = Home::new();
     let sid = "freshness";

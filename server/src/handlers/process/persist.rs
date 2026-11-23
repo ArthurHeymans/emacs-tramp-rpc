@@ -356,6 +356,10 @@ pub async fn ack(params: Value) -> HandlerResult {
 /// have no client handle any more: running ones are terminated and exit
 /// records are dropped.
 ///
+/// `discarded: [{pid, reason}]` names processes whose client handle was
+/// deleted while the client was disconnected; the reason is logged when such
+/// a process is terminated.
+///
 /// With `supersedes: PREFIX` every other live daemon whose session starts
 /// with PREFIX is terminated (see [`crate::daemon::terminate_superseded`]).
 ///
@@ -372,9 +376,16 @@ pub async fn reattach(params: Value) -> HandlerResult {
         since: u64,
     }
     #[derive(Deserialize)]
+    struct Discarded {
+        pid: u32,
+        reason: String,
+    }
+    #[derive(Deserialize)]
     struct Params {
         #[serde(default)]
         processes: Vec<Entry>,
+        #[serde(default)]
+        discarded: Vec<Discarded>,
         #[serde(default)]
         supersedes: Option<String>,
     }
@@ -385,6 +396,11 @@ pub async fn reattach(params: Value) -> HandlerResult {
         ));
     }
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let mut reasons: HashMap<u32, String> = params
+        .discarded
+        .into_iter()
+        .map(|entry| (entry.pid, entry.reason))
+        .collect();
     let superseded = match &params.supersedes {
         Some(prefix) => crate::daemon::terminate_superseded(prefix)?,
         None => Vec::new(),
@@ -428,7 +444,7 @@ pub async fn reattach(params: Value) -> HandlerResult {
     );
     for pid in orphans {
         forget(pid);
-        tokio::spawn(discard_pipe_process(pid));
+        tokio::spawn(discard_pipe_process(pid, reasons.remove(&pid)));
     }
 
     Ok(msgpack_map! {

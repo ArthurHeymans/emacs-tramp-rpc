@@ -551,9 +551,11 @@ terminates the old daemon and its processes on reconnect, and Emacs
 reports those processes as ended with an unknown status.
 
 A suspended process that is deleted locally is terminated on the remote
-host at the next connection.  PTY processes and explicit disconnects
-(~tramp-cleanup-connection~, ~tramp-cleanup-all-connections~) still
-terminate remote processes, and exiting Emacs shuts its daemons down.
+host at the next connection.  Emacs shows in =*Messages*= which Lisp code
+deleted it and passes that reason on to the daemon log.  PTY processes and
+explicit disconnects (~tramp-cleanup-connection~,
+~tramp-cleanup-all-connections~) still terminate remote processes, and
+exiting Emacs shuts its daemons down.
 
 Exiting Emacs cannot reach a daemon whose connection was already lost, and
 a crashed Emacs reaches none.  To clean those up, each Emacs records the
@@ -574,9 +576,11 @@ host; =<session>.log= records connections, process starts (with the OS
 PID) and exits (exit code or signal), and every kill or signal request with
 its reason.  For a process ended from Emacs the reason names the Lisp code
 that asked, such as =relay ended in Emacs; relay NAME; callers delete-process
-< acp-shutdown < ...; command kill-buffer=.  The
-socket path must fit the platform's Unix socket limit (about 100 bytes), so
-a very long remote =$HOME= prevents persistence.
+< acp-shutdown < ...; command kill-buffer=.  A process deleted while its
+connection was lost is logged as =discarding pid=N: no client holds it;
+reason=relay ended in Emacs while disconnected; ...= when Emacs
+reconnects.  The socket path must fit the platform's Unix socket limit
+(about 100 bytes), so a very long remote =$HOME= prevents persistence.
 
 * Troubleshooting
 

@@ -735,20 +735,26 @@ EVENT is the process event string."
       (tramp-rpc--forget-write-queue proc info)
       ;; A suspended relay has no transport; the daemon terminates the
       ;; process at the next reattach, which no longer lists it.
-      (let ((kill-remote
-             (not (or (process-get proc :tramp-rpc-exited)
-                      (process-get proc :tramp-rpc-remote-exited)
-                      (process-get proc :tramp-rpc-transport-cleanup)
-                      (process-get proc :tramp-rpc-suspended)
-                      (tramp-rpc--transport-dead-p connection)))))
+      (let* ((ended (or (process-get proc :tramp-rpc-exited)
+                        (process-get proc :tramp-rpc-remote-exited)
+                        (process-get proc :tramp-rpc-transport-cleanup)))
+             (unreachable (or (process-get proc :tramp-rpc-suspended)
+                              (tramp-rpc--transport-dead-p connection)))
+             (kill-remote (not (or ended unreachable))))
         ;; Mark the relay terminal before waiting for the remote kill, so a
         ;; sentinel call nested in that wait does not kill it again.
         (process-put proc :tramp-rpc-exited t)
-        (when (and kill-remote vec pid)
-          (tramp-rpc--best-effort
-            (tramp-rpc--kill-remote-process
-             vec pid 9 (process-get proc :tramp-rpc-connection)
-             (tramp-rpc--signal-reason "relay ended in Emacs" proc)))))
+        (when (and vec pid)
+          (cond
+           (kill-remote
+            (tramp-rpc--best-effort
+              (tramp-rpc--kill-remote-process
+               vec pid 9 (process-get proc :tramp-rpc-connection)
+               (tramp-rpc--signal-reason "relay ended in Emacs" proc))))
+           ((and (not ended)
+                 (or (process-get proc :tramp-rpc-suspended)
+                     (tramp-rpc--persistent-transport-p connection)))
+            (tramp-rpc--persist-record-discard proc vec pid)))))
       (when-let* ((stderr-process (plist-get info :stderr-process)))
         (when (process-live-p stderr-process)
           (tramp-rpc--best-effort (delete-process stderr-process))))
@@ -1724,6 +1730,23 @@ reattached by the next connection."
   "Automatic reconnection state per connection key.
 Value is a plist with :vec, :attempt, :timer and :probe.")
 
+(defvar tramp-rpc--persist-discarded (make-hash-table :test 'equal)
+  "Remote processes whose relay ended while its connection was lost.
+Keys are connection keys, values lists of (PID . REASON).  The next
+reattach hands them to the daemon, which logs REASON when it terminates
+the process.")
+
+(defun tramp-rpc--persist-record-discard (relay vec pid)
+  "Remember why RELAY, remote PID on VEC, ended while disconnected.
+The reason names the Lisp code that deleted RELAY; it is shown now and
+logged by the daemon when the next connection terminates the process."
+  (let ((reason (tramp-rpc--signal-reason
+                 "relay ended in Emacs while disconnected" relay)))
+    (push (cons pid reason)
+          (gethash (tramp-rpc--connection-key vec) tramp-rpc--persist-discarded))
+    (message "tramp-rpc: %s ended while %s is unreachable; its remote process is terminated on reconnect (%s)"
+             (process-name relay) (tramp-file-name-host vec) reason)))
+
 (defun tramp-rpc--suspend-on-loss-p (connection-process)
   "Non-nil when relays of CONNECTION-PROCESS are suspended, not deleted.
 That is the case when a persistent transport died without an explicit
@@ -1902,7 +1925,9 @@ reconnection is retried."
                     vec (tramp-rpc-connection-process connection)))
            (binaries (mapcar (lambda (relay)
                                (cons relay (tramp-rpc--relay-binary-path relay)))
-                             relays)))
+                             relays))
+           (key (tramp-rpc--connection-key vec))
+           (discarded (gethash key tramp-rpc--persist-discarded)))
       ;; Replayed output follows the response; route it to the relays first.
       (dolist (relay relays)
         (tramp-rpc--attach-relay relay connection))
@@ -1918,11 +1943,25 @@ reconnection is retried."
                  (result (tramp-rpc--call
                           vec "process.reattach"
                           `((processes . ,(vconcat entries))
+                            ,@(when discarded
+                                `((discarded
+                                   . ,(vconcat
+                                       (mapcar (lambda (entry)
+                                                 `((pid . ,(car entry))
+                                                   (reason . ,(cdr entry))))
+                                               (reverse discarded))))))
                             (supersedes . ,(tramp-rpc--persist-session-prefix vec)))
                           connection))
                  (missing (append (alist-get 'missing result) nil))
                  (fresh (eq (alist-get 'fresh result) t))
                  (superseded (append (alist-get 'superseded result) nil)))
+            ;; Relays may have ended while the request was pending.
+            (let ((remaining (seq-difference
+                              (gethash key tramp-rpc--persist-discarded)
+                              discarded #'eq)))
+              (if remaining
+                  (puthash key remaining tramp-rpc--persist-discarded)
+                (remhash key tramp-rpc--persist-discarded)))
             (tramp-rpc--persist-cancel-reconnect vec)
             (when superseded
               (message "tramp-rpc: terminated %d superseded daemon(s) on %s and their processes"
