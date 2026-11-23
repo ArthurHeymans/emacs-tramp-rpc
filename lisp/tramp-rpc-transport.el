@@ -211,10 +211,87 @@ any access to the host or to a suspended process reconnects them."
   :type '(repeat number)
   :group 'tramp-rpc)
 
-(defvar tramp-rpc--session-uuid
-  (format "%06x%06x" (random #x1000000) (random #x1000000))
-  "Random identifier of this Emacs session.
-Each Emacs session talks to its own remote daemons.")
+(defcustom tramp-rpc-persist-session-directory
+  (locate-user-emacs-file "tramp-rpc-sessions/")
+  "Directory recording which Emacs uses which daemon session ID.
+Each file is named after a session ID and holds the PID and host of the
+Emacs that uses it.  A new Emacs takes over the ID of an Emacs that is no
+longer running, so on the next connection to a host it reaches the daemons
+the previous Emacs left behind: their unreachable processes are terminated,
+and daemons of an older server build are shut down."
+  :type 'directory
+  :group 'tramp-rpc)
+
+(defvar tramp-rpc--session-uuid nil
+  "Identifier of this Emacs session, or nil until first needed.
+Each Emacs session talks to its own remote daemons.  See
+`tramp-rpc-persist-session-directory'.")
+
+(defun tramp-rpc--session-owner-live-p (owner)
+  "Return non-nil when OWNER, a \"PID HOST\" string, may still run.
+An owner on another host cannot be checked and counts as live."
+  (pcase (split-string owner " " t "[ \t\n]+")
+    (`(,pid ,host)
+     (or (not (equal host (system-name)))
+         (let ((comm (alist-get 'comm (process-attributes (string-to-number pid)))))
+           (and comm (string-match-p "emacs" (downcase comm))))))
+    (_ nil)))
+
+(defun tramp-rpc--create-session-file (file owner)
+  "Create FILE holding OWNER.  Return nil when FILE already exists."
+  (condition-case nil
+      (progn (write-region owner nil file nil 'silent nil 'excl) t)
+    (file-already-exists nil)))
+
+(defun tramp-rpc--take-over-session (file owner)
+  "Make OWNER the owner of session FILE when its owner is gone.
+Return the session ID, or nil when FILE is in use or another Emacs took
+it over first."
+  (when-let* ((previous (condition-case nil
+                            (with-temp-buffer
+                              (insert-file-contents file)
+                              (buffer-string))
+                          (file-missing nil)))
+              ((not (tramp-rpc--session-owner-live-p previous)))
+              (claim (format "%s.%d" file (emacs-pid))))
+    ;; Renaming is atomic: of several Emacsen taking over FILE at once only
+    ;; one moves it away, and only that one recreates it.
+    (when (condition-case nil
+              (progn (rename-file file claim) t)
+            ((file-missing file-already-exists) nil))
+      (delete-file claim)
+      (and (tramp-rpc--create-session-file file owner)
+           (file-name-nondirectory file)))))
+
+(defun tramp-rpc--claim-session-uuid ()
+  "Return a session ID for this Emacs, reusing one of an exited Emacs."
+  ;; The first claim usually happens while connecting from a remote buffer;
+  ;; `process-attributes' would then ask that host about a local PID.
+  (let ((default-directory (expand-file-name "~/"))
+        (dir (file-name-as-directory tramp-rpc-persist-session-directory))
+        (owner (format "%d %s\n" (emacs-pid) (system-name))))
+    (condition-case err
+        (progn
+          (make-directory dir t)
+          (or (seq-some (lambda (file) (tramp-rpc--take-over-session file owner))
+                        (directory-files dir t "\\`[0-9a-f]\\{12\\}\\'"))
+              (let (uuid)
+                (while (not (tramp-rpc--create-session-file
+                             (expand-file-name
+                              (setq uuid (format "%06x%06x" (random #x1000000)
+                                                 (random #x1000000)))
+                              dir)
+                             owner)))
+                uuid)))
+      (file-error
+       (message "tramp-rpc: cannot record session in %s: %s"
+                dir (error-message-string err))
+       (format "%06x%06x" (random #x1000000) (random #x1000000))))))
+
+(defun tramp-rpc--session-uuid ()
+  "Return the session ID of this Emacs, claiming one on first use."
+  (or tramp-rpc--session-uuid
+      (setq tramp-rpc--session-uuid (tramp-rpc--claim-session-uuid))))
 
 (defun tramp-rpc--short-hash (object)
   "Return a 6-character hash of OBJECT's printed representation."
@@ -223,7 +300,7 @@ Each Emacs session talks to its own remote daemons.")
 (defun tramp-rpc--persist-session-prefix (vec)
   "Return the prefix shared by the daemon session IDs of VEC in this Emacs."
   (format "%s-%s-"
-          tramp-rpc--session-uuid
+          (tramp-rpc--session-uuid)
           (tramp-rpc--short-hash (tramp-rpc--connection-key vec))))
 
 (defun tramp-rpc--persist-session-id (vec binary-path)

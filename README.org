@@ -553,8 +553,19 @@ reports those processes as ended with an unknown status.
 A suspended process that is deleted locally is terminated on the remote
 host at the next connection.  PTY processes and explicit disconnects
 (~tramp-cleanup-connection~, ~tramp-cleanup-all-connections~) still
-terminate remote processes, and exiting Emacs shuts its daemons down.  A
-daemon that Emacs never returns to exits after
+terminate remote processes, and exiting Emacs shuts its daemons down.
+
+Exiting Emacs cannot reach a daemon whose connection was already lost, and
+a crashed Emacs reaches none.  To clean those up, each Emacs records the
+session ID of its daemons in ~tramp-rpc-persist-session-directory~
+(=~/.emacs.d/tramp-rpc-sessions/= by default) and the next Emacs takes over
+the ID of one that is no longer running.  On its first connection to a
+host it reaches the daemon left behind, which terminates the processes no
+Emacs can reach any more, or, after an upgrade, starts a daemon of the new
+build that shuts the old one down.  Emacsen running at the same time keep
+separate IDs.
+
+A daemon that Emacs never returns to exits after
 ~tramp-rpc-persist-idle-timeout~ (one week by default), or ten minutes after
 its last process is gone.
 

@@ -1149,6 +1149,9 @@ This matches the behavior expected by `tramp-test28-process-file'."
   (error "tramp-rpc mock tests require Tramp >= %s, but %s is loaded; set TRAMP_SOURCE to a supported checkout"
          tramp-rpc-mock-test--minimum-tramp-version tramp-version))
 (require 'tramp-rpc)
+;; Never claim daemon session IDs in the user's Emacs directory.
+(setq tramp-rpc-persist-session-directory
+      (make-temp-file "tramp-rpc-mock-sessions-" t))
 (declare-function tramp-rpc--handle-pty-exit "tramp-rpc-process" (local-process exit-code))
 (declare-function tramp-rpc--queue-pty-delivery
                   "tramp-rpc-process"
@@ -9883,6 +9886,76 @@ non-persistent transport are not the daemon's to keep."
       (should-not (equal sid (nth 1 (tramp-rpc--persist-server-args
                                      (tramp-dissect-file-name "/rpc:other:/tmp/")
                                      "/bin/a")))))))
+
+(defmacro tramp-rpc-mock-test--with-session-dir (dir &rest body)
+  "Run BODY with an empty session directory bound to DIR and no session ID."
+  (declare (indent 1))
+  `(let* ((,dir (file-name-as-directory
+                 (make-temp-file "tramp-rpc-sessions-" t)))
+          (tramp-rpc-persist-session-directory ,dir)
+          (tramp-rpc--session-uuid nil))
+     (unwind-protect (progn ,@body)
+       (delete-directory ,dir t))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-is-recorded ()
+  "The session ID is claimed once and recorded with this Emacs as owner."
+  (tramp-rpc-mock-test--with-session-dir dir
+    (let ((uuid (tramp-rpc--session-uuid)))
+      (should (string-match-p "\\`[0-9a-f]\\{12\\}\\'" uuid))
+      (should (equal (tramp-rpc--session-uuid) uuid))
+      (should (equal (directory-files dir nil "\\`[^.]") (list uuid)))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name uuid dir))
+                       (buffer-string))
+                     (format "%d %s\n" (emacs-pid) (system-name)))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-of-exited-emacs-is-reused ()
+  "A new Emacs takes over the session ID of an Emacs that is gone."
+  (tramp-rpc-mock-test--with-session-dir dir
+    (let ((file (expand-file-name "0123456789ab" dir))
+          (dead (let ((p (start-process "tramp-rpc-dead" nil "true")))
+                  (while (process-live-p p) (accept-process-output p 0.05))
+                  (process-id p))))
+      (write-region (format "%d %s\n" dead (system-name)) nil file nil 'silent)
+      (should (equal (tramp-rpc--session-uuid) "0123456789ab"))
+      (should (equal (directory-files dir nil "\\`[^.]") '("0123456789ab")))
+      (should (string-prefix-p (format "%d " (emacs-pid))
+                               (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (buffer-string))))
+      (should (string-prefix-p "0123456789ab-"
+                               (tramp-rpc--persist-session-prefix
+                                (tramp-dissect-file-name "/rpc:persist:/tmp/")))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-of-running-emacs-is-kept ()
+  "The session ID of a running Emacs, or of another host, is never taken."
+  (tramp-rpc-mock-test--with-session-dir dir
+    (write-region (format "%d %s\n" (emacs-pid) (system-name))
+                  nil (expand-file-name "aaaaaaaaaaaa" dir) nil 'silent)
+    (write-region "1 some-other-host\n"
+                  nil (expand-file-name "bbbbbbbbbbbb" dir) nil 'silent)
+    (let ((uuid (tramp-rpc--session-uuid)))
+      (should-not (member uuid '("aaaaaaaaaaaa" "bbbbbbbbbbbb")))
+      (should (equal (directory-files dir nil "\\`[^.]")
+                     (sort (list "aaaaaaaaaaaa" "bbbbbbbbbbbb" uuid) #'string<))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-from-remote-buffer ()
+  "Claiming from a remote `default-directory' checks owners locally."
+  (tramp-rpc-mock-test--with-session-dir dir
+    (write-region (format "%d %s\n" (emacs-pid) (system-name))
+                  nil (expand-file-name "aaaaaaaaaaaa" dir) nil 'silent)
+    (let ((default-directory "/rpc:persist:/tmp/"))
+      (cl-letf (((symbol-function 'tramp-rpc-file-name-handler)
+                 (lambda (operation &rest _)
+                   (error "Remote %s while claiming a session" operation))))
+        (should-not (equal (tramp-rpc--session-uuid) "aaaaaaaaaaaa"))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-without-directory ()
+  "An unwritable session directory still yields a fresh session ID."
+  (let ((tramp-rpc-persist-session-directory "/dev/null/sessions/")
+        (tramp-rpc--session-uuid nil)
+        (inhibit-message t))
+    (should (string-match-p "\\`[0-9a-f]\\{12\\}\\'" (tramp-rpc--session-uuid)))))
 
 (ert-deftest tramp-rpc-mock-test-persist-explicit-disconnect-shuts-down-daemon ()
   "An explicit disconnect of a persistent transport stops its daemon."
