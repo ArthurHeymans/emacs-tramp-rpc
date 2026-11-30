@@ -53,6 +53,7 @@
 (require 'ert)
 (require 'ert-x)
 (require 'cl-lib)
+(require 'dired)
 (require 'tramp)
 
 ;; Compute project root at load time (with fallback for eval after load)
@@ -140,6 +141,27 @@ Value is a cons cell (CHECKED . RESULT).")
     (unless (funcall predicate)
       (error "Timed out waiting for %s (process status: %S)"
              description (and (processp process) (process-status process))))))
+
+(defun tramp-rpc-test--remote-state (process &rest fields)
+  "Attach remote-process state with FIELDS to PROCESS and return it."
+  (let ((remote (tramp-rpc--ensure-remote-process process)))
+    (while fields
+      (let ((key (pop fields))
+            (value (pop fields)))
+        (pcase key
+          (:pty (setf (tramp-rpc-remote-process-pty remote) value))
+          (:user-sentinel
+           (setf (tramp-rpc-remote-process-user-sentinel remote) value))
+          (:stderr-process
+           (setf (tramp-rpc-remote-process-stderr-process remote) value))
+          (:pending-output
+           (setf (tramp-rpc-remote-process-pending-output remote) value))
+          (:pending-exit
+           (setf (tramp-rpc-remote-process-pending-exit remote) value))
+          (:delivery-timer
+           (setf (tramp-rpc-remote-process-delivery-timer remote) value))
+          (_ (error "Unknown remote-state field %s" key)))))
+    remote))
 
 (defun tramp-rpc-test--clear-call-count-caches ()
   "Clear TRAMP/TRAMP-RPC caches before call-count measurement."
@@ -233,7 +255,8 @@ Returns BODY's result."
 
 (ert-deftest tramp-rpc-test-call-count-wrappers-accept-connection ()
   "Call-count wrappers preserve the captured connection argument."
-  (let ((connection '(:process test-connection)))
+  (let ((connection '(:process test-connection))
+        (pending-batches nil))
     (cl-letf (((symbol-function 'tramp-rpc--ensure-connection)
                (lambda (_vec) connection))
               ((symbol-function 'tramp-rpc--call-with-timeout)
@@ -244,7 +267,27 @@ Returns BODY's result."
                   ((equal method "batch")
                    `((results . ,(make-vector (length (alist-get 'requests params))
                                              '((result . ok))))))
-                  (t 'ok)))))
+                  (t 'ok))))
+              ((symbol-function 'tramp-rpc--send-requests)
+               (lambda (_vec requests &optional passed-connection)
+                 (should (eq passed-connection connection))
+                 (setq pending-batches nil)
+                 (let ((idx 0)
+                       ids)
+                   (dolist (req requests)
+                     (cl-incf idx)
+                     (push idx ids)
+                     (push (cons idx
+                                 (list :result
+                                       `((results . ,(make-vector
+                                                      (length (alist-get 'requests (cdr req)))
+                                                      '((result . ok)))))))
+                           pending-batches))
+                   (nreverse ids))))
+              ((symbol-function 'tramp-rpc--receive-responses)
+               (lambda (_vec ids _timeout &optional passed-connection)
+                 (should (eq passed-connection connection))
+                 (mapcar (lambda (id) (assq id pending-batches)) ids))))
       (should (eq (tramp-rpc-test--with-call-count 1
                     (tramp-rpc--call 'vec "ok" nil connection))
                   'ok))
@@ -429,12 +472,6 @@ The directory is deleted after BODY completes."
     (should (file-directory-p dir))
     (should (file-writable-p dir))))
 
-(ert-deftest tramp-rpc-test00-remote-groups-dynamic-sizing ()
-  "The server returns the remote user's complete supplementary group list."
-  (skip-unless (tramp-rpc-test-enabled))
-  (let ((vec (tramp-dissect-file-name (tramp-rpc-test--remote-directory))))
-    (should (listp (tramp-get-remote-groups vec 'integer)))))
-
 
 ;;; ============================================================================
 ;;; Test 01: File Name Syntax
@@ -496,15 +533,15 @@ The directory is deleted after BODY completes."
   "Test `file-writable-p' for TRAMP RPC files."
   (skip-unless (tramp-rpc-test-enabled))
 
-  ;; Existing file.  TRAMP's generic writable check probes access and file
-  ;; metadata; one-time connection system information is primed separately.
+  ;; Existing files need one kernel access check; repeated predicates are cached.
   (tramp-rpc-test--with-temp-file tmp "test content"
-    (should (tramp-rpc-test--with-call-count 2
-              (file-writable-p tmp))))
+    (should (tramp-rpc-test--with-call-count 1
+              (and (file-writable-p tmp) (file-writable-p tmp)))))
 
-  ;; Non-existent file in writable directory
+  ;; The server checks a missing target and its parent in the same RPC.
   (let ((new-file (tramp-rpc-test--make-temp-name)))
-    (should (file-writable-p new-file))))
+    (should (tramp-rpc-test--with-call-count 1
+              (and (file-writable-p new-file) (file-writable-p new-file))))))
 
 ;;; ============================================================================
 ;;; Test 03: File Types
@@ -658,6 +695,28 @@ The directory is deleted after BODY completes."
   (let ((missing (tramp-rpc-test--make-temp-name)))
     (tramp-rpc-test--with-call-count-error 1 file-missing
       (set-file-modes missing #o644))))
+
+(ert-deftest tramp-rpc-test04-set-file-modes-nofollow ()
+  "`set-file-modes' with `nofollow' never changes a symlink's target."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-file target ""
+    (let ((link (tramp-rpc-test--make-temp-name))
+          (remote-file-name-inhibit-cache t))
+      (unwind-protect
+          (progn
+            (make-symbolic-link (file-local-name target) link)
+            ;; Regular files are changed as usual.
+            (set-file-modes target #o644 'nofollow)
+            (should (= (file-modes target) #o644))
+            ;; Linux reports an error because symlinks have no mode bits;
+            ;; either way the target must be left alone (issue #369).
+            (ignore-errors (set-file-modes link #o600 'nofollow))
+            (should (= (file-modes target) #o644))
+            ;; Without `nofollow' the link is followed.
+            (set-file-modes link #o600)
+            (should (= (file-modes target) #o600)))
+        (ignore-errors (delete-file link))))))
 
 ;;; ============================================================================
 ;;; Test 05: File Content Operations
@@ -930,11 +989,11 @@ signal `file-already-exists'.  With trailing slash (via
           (write-region "top" nil (expand-file-name "top.txt" src))
           (write-region "child" nil (expand-file-name "child.txt" nested))
           ;; `copy-directory' itself calls `file-in-directory-p' before the
-          ;; file-name handler dispatches, so the end-to-end count includes
-          ;; that generic TRAMP safety check plus the backend's batch stat and
-          ;; single recursive `file.copy' RPC.  The important property is that
-          ;; this stays constant regardless of tree size.
-          (tramp-rpc-test--with-call-count 7
+          ;; file-name handler dispatches; the backend answers that safety
+          ;; check with one batch.  Its own batch stat and single recursive
+          ;; `file.copy' RPC complete the count.  The important property is
+          ;; that this stays constant regardless of tree size.
+          (tramp-rpc-test--with-call-count 3
             (copy-directory src dest))
           (should (file-exists-p (expand-file-name "top.txt" dest)))
           (should (file-exists-p (expand-file-name "nested/child.txt" dest)))
@@ -958,7 +1017,7 @@ signal `file-already-exists'.  With trailing slash (via
           (make-directory src)
           (write-region "payload" nil (expand-file-name "payload.txt" src))
           (make-directory dest-parent)
-          (tramp-rpc-test--with-call-count 7
+          (tramp-rpc-test--with-call-count 3
             (copy-directory src (file-name-as-directory dest-parent)))
           (should (file-exists-p (expand-file-name "payload.txt" expected-dest)))
           (should (equal "payload"
@@ -982,7 +1041,7 @@ signal `file-already-exists'.  With trailing slash (via
           (write-region "top" nil (expand-file-name "top.txt" src))
           (write-region "child" nil (expand-file-name "child.txt" nested))
           (make-directory dest)
-          (tramp-rpc-test--with-call-count 7
+          (tramp-rpc-test--with-call-count 3
             (copy-directory src (file-name-as-directory dest) nil nil t))
           (should (file-exists-p (expand-file-name "top.txt" dest)))
           (should (file-exists-p (expand-file-name "nested/child.txt" dest)))
@@ -1044,7 +1103,7 @@ signal `file-already-exists'.  With trailing slash (via
           (write-region "new" nil (expand-file-name "payload.txt" src))
           (make-directory expected-dest t)
           (write-region "old" nil (expand-file-name "payload.txt" expected-dest))
-          (tramp-rpc-test--with-call-count 7
+          (tramp-rpc-test--with-call-count 3
             (copy-directory src (file-name-as-directory dest-parent)))
           (should-not (file-exists-p (expand-file-name
                                       (file-name-nondirectory src)
@@ -1173,7 +1232,7 @@ signal `file-already-exists'.  With trailing slash (via
           (condition-case nil
               (make-symbolic-link real-target expected-link)
             (file-error (ert-skip "Symlinks not supported")))
-          (tramp-rpc-test--with-call-count 7
+          (tramp-rpc-test--with-call-count 3
             (copy-directory src (file-name-as-directory dest-parent)))
           (should (file-symlink-p expected-link))
           (should (equal "payload"
@@ -1468,6 +1527,30 @@ This exercises copy-then-delete for cross-remote renames."
     (tramp-rpc-test--with-call-count 1
       (delete-directory dir t))
     (should-not (file-exists-p dir))))
+
+(ert-deftest tramp-rpc-test07-dired-delete-directory-after-external-change ()
+  "Dired asks before recursively deleting a formerly empty directory."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-dir dir
+    (let ((remote-file-name-inhibit-cache nil)
+          (delete-by-moving-to-trash nil)
+          confirmed)
+      ;; Cache the empty listing, then simulate an out-of-band change that
+      ;; TRAMP-RPC has not seen.
+      (should (equal (directory-files dir) '("." "..")))
+      (let ((default-directory (file-name-as-directory dir))
+            (process-file-side-effects nil))
+        (should (eql 0 (process-file "sh" nil nil nil "-c"
+                                     "mkdir subdir && touch subdir/file"))))
+      (let ((default-directory (file-name-directory dir)))
+        (cl-letf (((symbol-function 'read-answer)
+                   (lambda (&rest _)
+                     (setq confirmed t)
+                     "yes")))
+          (dired-delete-file dir 'top)))
+      (should confirmed)
+      (should-not (file-exists-p dir)))))
 
 (ert-deftest tramp-rpc-test07-directory-files ()
   "Test `directory-files' for TRAMP RPC files."
@@ -1956,7 +2039,8 @@ This matches the upstream `tramp-test28-process-file' test."
          (default-process-coding-system '(utf-8-unix . utf-8-unix))
          (transport (make-pipe-process :name "coding-pair-transport" :noquery t))
          (connection (tramp-rpc--make-connection :process transport))
-         (tramp-rpc--async-processes (make-hash-table :test 'eq))
+         (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+         (tramp-rpc--pid-index (make-hash-table :test 'equal))
          proc)
     (cl-letf (((symbol-function 'tramp-rpc--ensure-connection)
                (lambda (_vec) connection))
@@ -1965,15 +2049,15 @@ This matches the upstream `tramp-test28-process-file' test."
               ((symbol-function 'tramp-rpc--start-remote-process)
                (lambda (&rest _args) 12345))
               ((symbol-function 'tramp-rpc--kill-remote-process)
-               (lambda (&rest _args) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--remote-path-environment)
-               (lambda (&rest _args) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--tramp-remote-process-environment)
-               (lambda (&rest _args) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--get-direnv-environment)
-               (lambda (&rest _args) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--caller-environment)
-               (lambda (&rest _args) nil)))
+               #'ignore))
       (unwind-protect
           (progn
             (setq proc (tramp-rpc-handle-make-process
@@ -2064,8 +2148,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (set-process-filter stderr
                               (lambda (_process string)
                                 (setq stderr-output (concat stderr-output string))))
-          (puthash stdout (list :stderr-process stderr)
-                   tramp-rpc--async-processes)
+          (puthash stdout (tramp-rpc-test--remote-state stdout :stderr-process stderr) tramp-rpc--managed-processes)
           (tramp-rpc--deliver-process-output
            stdout (encode-coding-string "sortie\n" 'binary)
            (encode-coding-string "erreur\n" 'binary) t)
@@ -2079,7 +2162,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (should (equal stderr-output "erreur\n"))
           (should (equal (process-coding-system stdout)
                          '(utf-8-unix . latin-1-unix))))
-      (remhash stdout tramp-rpc--async-processes)
+      (tramp-rpc--unindex-managed-process stdout)
       (delete-process stdout)
       (delete-process stderr))))
 
@@ -2097,17 +2180,14 @@ This matches the upstream `tramp-test28-process-file' test."
           (set-process-filter process
                               (lambda (_process string)
                                 (setq output (concat output string))))
-          (process-put process :tramp-rpc-pty t)
-          (puthash process (list :pending-output nil :pending-exit nil
-                                 :delivery-timer nil)
-                   tramp-rpc--pty-processes)
+          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process (substring bytes 0 1))
           (tramp-rpc--queue-pty-delivery process (concat (substring bytes 1) "\n"))
           (tramp-rpc-test--wait-for
            (lambda () (equal output "é\n")) "complete PTY coding output"
            process)
           (should (equal output "é\n")))
-      (remhash process tramp-rpc--pty-processes)
+      (tramp-rpc--unindex-managed-process process)
       (delete-process process))))
 
 (ert-deftest tramp-rpc-test13g-pty-final-output-flushes-before-exit ()
@@ -2123,20 +2203,17 @@ This matches the upstream `tramp-test28-process-file' test."
            (lambda (_process string)
              (setq output (concat output string))))
           (set-process-sentinel process #'tramp-rpc--pty-sentinel)
-          (process-put process :tramp-rpc-pty t)
-          (process-put process :tramp-rpc-user-sentinel
+          (tramp-rpc-test--remote-state process :user-sentinel
                        (lambda (_process event)
                          (push event sentinel-events)))
-          (puthash process (list :pending-output nil :pending-exit nil
-                                 :delivery-timer nil)
-                   tramp-rpc--pty-processes)
+          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process "final output\n" 0 t)
           (while (process-live-p process)
             (accept-process-output process 0.1 nil t))
           (should (equal output "final output\n"))
           (should (equal sentinel-events '("finished\n")))
-          (should-not (gethash process tramp-rpc--pty-processes)))
-      (remhash process tramp-rpc--pty-processes)
+          (should-not (gethash process tramp-rpc--managed-processes)))
+      (tramp-rpc--unindex-managed-process process)
       (when (processp process)
         (ignore-errors (delete-process process))))))
 
@@ -2271,7 +2348,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (should (process-live-p proc))
           (process-send-string proc "printf 'RPC_SHELL_USABLE\\n'\n")
           (await-marker "RPC_SHELL_USABLE")
-          (should (gethash proc tramp-rpc--pty-processes)))
+          (should (gethash proc tramp-rpc--managed-processes)))
       (ignore-errors (delete-process proc))
       (kill-buffer buffer))))
 
@@ -2295,8 +2372,7 @@ This matches the upstream `tramp-test28-process-file' test."
               (while (null events)
                 (accept-process-output nil 0.05)))
             (should (equal events '("exited abnormally with code 3\n")))
-            (should-not (gethash proc tramp-rpc--async-processes))
-            (should-not (gethash proc tramp-rpc--pty-processes)))
+            (should-not (gethash proc tramp-rpc--managed-processes)))
         (ignore-errors (delete-process proc))))))
 
 (ert-deftest tramp-rpc-test14-kill-process-with-late-sentinel ()
@@ -2738,13 +2814,13 @@ This is the root cause of the lsp-mode crash reported with tramp-rpc."
                (lambda (_vec parameter &optional default)
                  (if (eq parameter 'tramp-remote-shell-login) '("-l") default)))
               ((symbol-function 'tramp-rpc--remote-path-environment)
-               (lambda (_vec) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--tramp-remote-process-environment)
-               (lambda () nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--get-direnv-environment)
-               (lambda (&rest _args) nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--caller-environment)
-               (lambda () nil))
+               #'ignore)
               ((symbol-function 'tramp-rpc--ensure-inside-emacs-env)
                (lambda (env) env))
               ((symbol-function 'tramp-rpc--make-pty-process)

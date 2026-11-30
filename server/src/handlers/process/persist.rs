@@ -28,10 +28,11 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 
 use super::super::HandlerResult;
-use super::pipe::{discard_pipe_process, get_process_map};
+use super::pipe::discard_pipe_process;
 use super::push::{
     current_generation, current_writer, exit_params, target_changed, write_notification,
 };
+use super::registry;
 use crate::WriterHandle;
 use crate::msgpack_map;
 use crate::protocol::RpcError;
@@ -465,9 +466,10 @@ pub async fn reattach(params: Value) -> HandlerResult {
     // Ensure every listed live process has an output push (covers an abort
     // between `process.start`'s response write and `start_output_push`).
     if !reattached_pids.is_empty() {
-        let mut processes = get_process_map().lock().await;
+        let mut processes = registry().lock();
         for pid in reattached_pids {
             if let Some(managed) = processes.get_mut(&pid)
+                && managed.is_pipe()
                 && !managed.terminating
                 && managed.output_push.is_none()
             {
@@ -500,7 +502,7 @@ pub async fn reattach(params: Value) -> HandlerResult {
 
 /// True while any managed pipe process is running.
 pub async fn has_live_processes() -> bool {
-    !get_process_map().lock().await.is_empty()
+    registry().lock().values().any(|managed| managed.is_pipe())
 }
 
 #[cfg(test)]

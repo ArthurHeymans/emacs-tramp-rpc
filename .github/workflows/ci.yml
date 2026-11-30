@@ -40,6 +40,13 @@ jobs:
           nix develop .#armv7-unknown-linux-musleabihf --command true
           nix develop .#armv5te-unknown-linux-musleabi --command true
 
+      - name: Test Elisp dev shell
+        run: |
+          nix develop .#elisp --command emacs -Q --batch \
+            --eval "(require 'tramp)" --eval "(require 'msgpack)" \
+            --eval "(require 'package-lint)"
+          nix develop .#elisp --command ./test/run-autoload-tests.sh
+
       - name: Test Nix Emacs package
         run: nix build .#checks.x86_64-linux.emacs-package
 
@@ -198,12 +205,14 @@ jobs:
             lisp/tramp-rpc-cache.el \
             lisp/tramp-rpc-connection.el \
             lisp/tramp-rpc-deploy.el \
+            lisp/tramp-rpc-environment.el \
             lisp/tramp-rpc-hops.el \
             lisp/tramp-rpc-magit.el \
             lisp/tramp-rpc-notify.el \
             lisp/tramp-rpc-process.el \
             lisp/tramp-rpc-protocol.el \
-            lisp/tramp-rpc-transport.el
+            lisp/tramp-rpc-transport.el \
+            lisp/tramp-rpc-majutsu.el
 
       - name: Check documentation strings
         run: |
@@ -217,12 +226,14 @@ jobs:
             lisp/tramp-rpc-cache.el \
             lisp/tramp-rpc-connection.el \
             lisp/tramp-rpc-deploy.el \
+            lisp/tramp-rpc-environment.el \
             lisp/tramp-rpc-hops.el \
             lisp/tramp-rpc-magit.el \
             lisp/tramp-rpc-notify.el \
             lisp/tramp-rpc-process.el \
             lisp/tramp-rpc-protocol.el \
-            lisp/tramp-rpc-transport.el
+            lisp/tramp-rpc-transport.el \
+            lisp/tramp-rpc-majutsu.el
 
       - name: Check function declarations
         run: |
@@ -556,6 +567,9 @@ jobs:
           #   :unstable: not recommended by upstream Tramp
           #   tramp-test46-asynchronous-requests: upstream stress test is
           #     timing-sensitive with tramp-rpc's RPC process relay in CI.
+          # Emacs 31.1.90 cannot infer tar-mode after stripping .gz (fixed
+          # upstream in 5bf385dad6e5). Set the mode explicitly in this test
+          # process so the archive write-region test can still run.
           # Use the checkout's TRAMP, not the installed package's autoloads.
           # Mixing them leaves tramp-autoloads loaded after unload on Emacs 30.
           emacs -Q --batch \
@@ -565,6 +579,7 @@ jobs:
             --eval "(setq package-load-list '((tramp nil) all))" \
             --eval "(package-initialize)" \
             -l test/run-tramp-tests.el \
+            --eval '(when (equal emacs-version "31.1.90") (push (cons (rx ".tar.gz" eos) (function tar-mode)) auto-mode-alist))' \
             --eval "(tramp-rpc-test-run-tests-batch-and-exit '(and (not (tag :unstable)) (not tramp-test46-asynchronous-requests)) t)"
 
       - name: Clone Emacs 31 tests

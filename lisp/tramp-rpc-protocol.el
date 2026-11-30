@@ -27,6 +27,20 @@
 
 (declare-function tramp-message "tramp-message")
 
+;; Package-Requires cannot express this.  We need `msgpack.el' from July 2026 or
+;; later (no version release for the change yet).  The `msgpack-read' arity
+;; changed to be > 1.  `msgpack.el' reports version 0.1.1 in
+;; its header while MELPA assigns a date, so no single version string is
+;; satisfied by the 2026 revival.  The revival's reader takes keyword arguments
+;; and the old one takes none, which is a stable, archive-independent
+;; difference.
+(defun tramp-rpc--check-msgpack-version ()
+  "Signal a clear error unless the loaded msgpack.el accepts reader options."
+  (unless (eq (cdr (func-arity 'msgpack-read)) 'many)
+    (error "Tramp RPC needs msgpack.el from July 2026 or later.  The loaded \
+`msgpack-read' takes no arguments, so server responses cannot be decoded.  \
+Upgrade the msgpack package")))
+
 (defun tramp-rpc--add-external-operation (&rest args)
   "Call `tramp-add-external-operation' with ARGS when available."
   (when (fboundp 'tramp-add-external-operation)
@@ -86,7 +100,7 @@ expensive expressions such as buffer sizes or `prin1' of large values."
 (defvar tramp-rpc-protocol--message-target nil
   "TRAMP vector or process used for level-6 protocol debug messages.")
 
-(defconst tramp-rpc-protocol-revision 1
+(defconst tramp-rpc-protocol-revision 4
   "Required RPC contract revision, independent of the package version.
 Bump together with the server's PROTOCOL_REVISION for incompatible changes.")
 
@@ -271,18 +285,23 @@ Returns the integer errno, or nil if not an IO error with errno."
 (defconst tramp-rpc-protocol-error-permission-denied -32002)
 (defconst tramp-rpc-protocol-error-io -32003)
 (defconst tramp-rpc-protocol-error-process -32004)
+(defconst tramp-rpc-protocol-error-server-busy -32005
+  "Admission rejected the request before it ran; it may be sent again.")
 
 ;; ============================================================================
 ;; Length-prefixed framing support
 ;; ============================================================================
 
 (defun tramp-rpc-protocol-read-length (buffer)
-  "Read the 4-byte big-endian length from BUFFER.
+  "Read the 4-byte big-endian length from BUFFER without allocating strings.
 Returns the length as an integer, or nil if the BUFFER is too short."
   (with-current-buffer buffer
-    (when (>= (point-max) (+ (mark-marker) 4))
-      (msgpack-bytes-to-unsigned
-       (buffer-substring (mark-marker) (+ (mark-marker) 4))))))
+    (let ((pos (marker-position (mark-marker))))
+      (when (>= (point-max) (+ pos 4))
+        (logior (ash (char-after pos) 24)
+                (ash (char-after (+ pos 1)) 16)
+                (ash (char-after (+ pos 2)) 8)
+                (char-after (+ pos 3)))))))
 
 (defun tramp-rpc-protocol-try-read-message (buffer)
   "Try to read a complete message from BUFFER.
@@ -311,13 +330,6 @@ response plist.  Returns nil if no complete message yet."
                   (mapcar (lambda (req)
                             `((method . ,(car req)) (params . ,(cdr req))))
                           requests)))))
-
-(defun tramp-rpc-protocol-encode-batch-request-with-id (requests)
-  "Encode a batch request containing multiple REQUESTS.
-REQUESTS is a list of (METHOD . PARAMS) cons cells.
-Returns a cons cell (ID . BYTES) for ID tracking."
-  (tramp-rpc-protocol-encode-request-with-id
-   "batch" (tramp-rpc-protocol-batch-params requests)))
 
 (defun tramp-rpc-protocol-decode-batch-response (response)
   "Decode a batch response into a list of individual results.
@@ -393,19 +405,6 @@ the server, since the remote side does not understand it."
 (defun tramp-rpc--path-to-bin (path)
   "Return PATH as an explicit MessagePack bin value."
   (msgpack-bin-make (tramp-rpc--path-to-bytes path)))
-
-(defun tramp-rpc--path-to-compatible-value (path)
-  "Return PATH as text when UTF-8-compatible, otherwise MessagePack binary.
-Using text for ordinary paths preserves compatibility with older servers whose
-path parameters predate binary-path support."
-  (let* ((bytes (tramp-rpc--path-to-bytes path))
-         (decoded (decode-coding-string bytes 'utf-8-unix)))
-    (if (and (cl-every (lambda (char)
-                         (not (eq (char-charset char) 'eight-bit)))
-                       decoded)
-             (equal bytes (encode-coding-string decoded 'utf-8-unix)))
-        decoded
-      (msgpack-bin-make bytes))))
 
 (defun tramp-rpc--encode-path (path)
   "Encode PATH for transmission to path-or-bytes server parameters.

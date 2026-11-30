@@ -1,6 +1,7 @@
 # TRAMP RPC
 
-for details about the project see @README.org
+for details about the project see @README.org, @doc/DEVELOPMENT.org, @doc/RPC_METHODS.org, and @doc/TECHNICAL_COMPARISON.org
+When adding, removing, or changing RPC methods or their params in `server/src/`, update `server/src/docgen.rs` and regenerate `doc/RPC_METHODS.org` with `UPDATE_RPC_DOCS=1 cargo test rpc_methods_doc_is_up_to_date`.
 
 # Backwards compatibility
 Elisp code needs to match the respective rust server. There is no backwards compatibility.
@@ -12,9 +13,9 @@ If building for a target other than linux, refer to that script for options.
 
 # Config settings
 
-The settings for this setup are located in `.config`
+The settings for this setup are located in `.config.local`
 
-@.config
+@.config.local
 
 This can include:
 
@@ -28,13 +29,23 @@ This can include:
 # Testing updates
 
 NEVER use emacsclient, unless the user specifically request this to reload the configuration.
-That will interfer with the users configuration
+That will interfere with the users configuration
 
 Always use `emacs -Q --batch --eval <lisp commands>`
 
-When testing updates to the rust server, always copy it to a temporary location and set `tramp-rpc-deploy-remote-directory` to the temporary path so that testing does not interfere with existing sessions. Use `scripts/build_all.sh` to rebuild the server binary. Then SCP it to a new location and set the variable.
+When testing updates to the rust server, always copy it to a temporary location and set `tramp-rpc-deploy-remote-directory` to the temporary path so that testing does not interfere with existing sessions. Use `scripts/build-all.sh` to rebuild the server binary. Then SCP it to a new location and set the variable.
 
 Always test changes to the code.
+
+## Test quality
+
+- Test observable behavior and regressions, not source text, generated-file
+  spelling, or the existence of definitions exercised by other tests.
+- For shell builders, execute the command against temporary local files and
+  assert outputs, exit status, and filesystem effects instead of command text.
+- Keep mocks at external boundaries.  Do not duplicate the implementation in
+  the expected result or add prerequisite skips for dependencies already required
+  by the suite.  Keep skips for genuinely optional platform capabilities.
 
 ## Test Example
 
