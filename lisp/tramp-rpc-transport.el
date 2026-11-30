@@ -495,9 +495,12 @@ is still its process's current timer.")
   "Generic TRAMP properties populated by tramp-rpc that depend on the route.
 Home-directory properties named ~USER are route-sensitive as well.")
 
+(defconst tramp-rpc--system-info-property "tramp-rpc-system-info"
+  "TRAMP connection property storing the cached system.info response.")
+
 (defconst tramp-rpc--owned-route-connection-properties
-  '("rpc-signal-strings"
-    " rpc-acl-enabled" " rpc-selinux-enabled" "tramp-rpc-system-info")
+  `("rpc-signal-strings"
+    " rpc-acl-enabled" " rpc-selinux-enabled" ,tramp-rpc--system-info-property)
   "Project-specific route-aware TRAMP connection properties.")
 
 (defvar tramp-rpc--route-property-access nil
