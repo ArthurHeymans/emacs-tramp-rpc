@@ -45,7 +45,7 @@ use tokio::time::Instant;
 use crate::handlers::HandlerResult;
 use crate::handlers::process::{
     PERSIST_PROCESSES, attach_notification_writer, cleanup_managed_processes,
-    detach_notification_writer, has_live_processes, has_state, run_sender,
+    detach_notification_writer, has_live_processes, has_state, idle_state_changed, run_sender,
 };
 use crate::protocol::RpcError;
 
@@ -113,7 +113,8 @@ fn utc_timestamp() -> String {
 
 pub(crate) fn daemon_log_str(msg: &str) {
     if LOG_ENABLED.load(Ordering::Relaxed) {
-        eprintln!("[{}] {}", utc_timestamp(), msg);
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "[{}] {}", utc_timestamp(), msg);
     }
 }
 
@@ -167,9 +168,9 @@ pub fn terminate_superseded(prefix: &str) -> Result<Vec<String>, RpcError> {
             "superseding daemons requires a persistent server",
         ));
     };
-    if prefix.is_empty() || !own.starts_with(prefix) {
+    if prefix.is_empty() || !prefix.ends_with('-') || !own.starts_with(prefix) {
         return Err(RpcError::invalid_params(format!(
-            "{prefix:?} is not a prefix of this daemon's session"
+            "{prefix:?} is not a delimited prefix of this daemon's session"
         )));
     }
     Ok(terminate_siblings(&daemon_dir(), prefix, own))
@@ -239,6 +240,8 @@ fn runs_daemon(pid: i32, session: &str) -> bool {
 struct Options {
     session_id: String,
     idle_timeout: Duration,
+    idle_with_exit_records: Duration,
+    idle_without_processes: Duration,
     ready_fd: Option<i32>,
 }
 
@@ -255,6 +258,8 @@ fn parse_options(args: &[String]) -> Option<Options> {
     let mut options = Options {
         session_id,
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        idle_with_exit_records: IDLE_WITH_EXIT_RECORDS,
+        idle_without_processes: IDLE_WITHOUT_PROCESSES,
         ready_fd: None,
     };
     let mut rest = args[1..].iter();
@@ -262,7 +267,20 @@ fn parse_options(args: &[String]) -> Option<Options> {
         let value = rest.next()?;
         match flag.as_str() {
             "--idle-timeout" => {
-                options.idle_timeout = Duration::from_secs(value.parse().ok()?);
+                // Clamp to 1..=1 year so Instant + Duration never overflows and
+                // a 0-second timeout cannot exit before `--connect` connects.
+                let secs: u64 = value.parse().ok()?;
+                options.idle_timeout = Duration::from_secs(secs.clamp(1, 365 * 24 * 3600));
+            }
+            "--idle-exit-timeout" => {
+                let secs: u64 = value.parse().ok()?;
+                options.idle_with_exit_records =
+                    Duration::from_secs(secs.clamp(1, 365 * 24 * 3600));
+            }
+            "--idle-empty-timeout" => {
+                let secs: u64 = value.parse().ok()?;
+                options.idle_without_processes =
+                    Duration::from_secs(secs.clamp(1, 365 * 24 * 3600));
             }
             "--ready-fd" => options.ready_fd = Some(value.parse().ok()?),
             _ => return None,
@@ -287,10 +305,13 @@ pub async fn run_mode(args: &[String]) -> Option<ExitCode> {
 }
 
 fn daemon_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join(".cache/emacs/tramp-rpc/daemons")
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        Some(home) => PathBuf::from(home).join(".cache/emacs/tramp-rpc/daemons"),
+        None => {
+            let uid = nix::unistd::getuid().as_raw();
+            PathBuf::from(format!("/tmp/tramp-rpc-{uid}/daemons"))
+        }
+    }
 }
 
 fn session_file(session_id: &str, extension: &str) -> PathBuf {
@@ -303,11 +324,20 @@ fn socket_path(session_id: &str) -> Option<PathBuf> {
 }
 
 fn ensure_daemon_dir() -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let dir = daemon_dir();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    let meta = std::fs::symlink_metadata(&dir)?;
+    let uid = nix::unistd::getuid().as_raw();
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory owned by uid {uid}", dir.display()),
+        ));
+    }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
 }
 
@@ -348,6 +378,198 @@ struct Session {
     peer_pid: Option<i32>,
 }
 
+/// Environment variables that belong to the connecting SSH session rather than
+/// the long-lived daemon.  Each `--connect` proxy forwards its current values
+/// over the Unix socket before RPC framing starts, and the daemon applies them
+/// to newly spawned children so `SSH_AUTH_SOCK`, `DISPLAY`, etc. stay fresh
+/// across reconnects.
+const SESSION_ENV_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+];
+
+/// Magic prefix on the Unix socket from `--connect` carrying the connecting
+/// SSH session's environment before MessagePack-RPC frames begin.
+const ENV_PREAMBLE_MAGIC: &[u8; 4] = b"TENV";
+/// Cap on the serialized session-env preamble.
+const MAX_ENV_PREAMBLE_BYTES: usize = 64 * 1024;
+
+type SessionEnvEntries = Vec<(String, Option<String>)>;
+
+static SESSION_ENV: std::sync::OnceLock<std::sync::Mutex<SessionEnvEntries>> =
+    std::sync::OnceLock::new();
+
+fn session_env_lock() -> std::sync::MutexGuard<'static, SessionEnvEntries> {
+    SESSION_ENV
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_session_env(env: Vec<(String, Option<String>)>) {
+    *session_env_lock() = env;
+}
+
+/// Apply the latest connecting SSH session's environment overrides to CMD.
+///
+/// Variables present in the current proxy's environment are set; variables
+/// absent from it are removed so stale values from the daemon's initial SSH
+/// session never leak into newly spawned children.  Called before applying
+/// caller-supplied `env` so explicit caller overrides still win.
+pub(crate) fn apply_session_env_tokio(cmd: &mut tokio::process::Command) {
+    if !PERSIST_PROCESSES.load(Ordering::Acquire) {
+        return;
+    }
+    let snapshot = session_env_lock().clone();
+    if snapshot.is_empty() {
+        for var in SESSION_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        return;
+    }
+    for (key, value) in snapshot {
+        match value {
+            Some(val) => {
+                cmd.env(key, val);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+}
+
+/// Synchronous `std::process::Command` counterpart of [`apply_session_env_tokio`].
+pub(crate) fn apply_session_env_std(cmd: &mut std::process::Command) {
+    if !PERSIST_PROCESSES.load(Ordering::Acquire) {
+        return;
+    }
+    let snapshot = session_env_lock().clone();
+    if snapshot.is_empty() {
+        for var in SESSION_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        return;
+    }
+    for (key, value) in snapshot {
+        match value {
+            Some(val) => {
+                cmd.env(key, val);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+}
+
+fn encode_session_env_preamble() -> Vec<u8> {
+    let mut payload = Vec::new();
+    for var in SESSION_ENV_VARS {
+        payload.extend_from_slice(var.as_bytes());
+        if let Ok(val) = std::env::var(var) {
+            payload.push(b'=');
+            payload.extend_from_slice(val.as_bytes());
+        }
+        payload.push(0);
+    }
+    let mut buf = Vec::with_capacity(8 + payload.len());
+    buf.extend_from_slice(ENV_PREAMBLE_MAGIC);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&payload);
+    buf
+}
+
+fn parse_session_env_payload(payload: &[u8]) -> Vec<(String, Option<String>)> {
+    let mut result = Vec::new();
+    for entry in payload.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if let Some(eq) = entry.iter().position(|b| *b == b'=') {
+            let key = String::from_utf8_lossy(&entry[..eq]).into_owned();
+            let val = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+            if SESSION_ENV_VARS.contains(&key.as_str()) {
+                result.push((key, Some(val)));
+            }
+        } else {
+            let key = String::from_utf8_lossy(entry).into_owned();
+            if SESSION_ENV_VARS.contains(&key.as_str()) {
+                result.push((key, None));
+            }
+        }
+    }
+    result
+}
+
+/// Peek up to 4 bytes on STREAM without consuming them, returning `Some(true)`
+/// if they match `ENV_PREAMBLE_MAGIC`, `Some(false)` if a client sent non-TENV
+/// bytes (e.g. a direct msgpack frame), or `None` on EOF/timeout/error.
+async fn peek_env_preamble_magic(stream: &UnixStream) -> Option<bool> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 4];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        tokio::time::timeout(remaining, stream.readable())
+            .await
+            .ok()?
+            .ok()?;
+        let n = match stream.try_io(tokio::io::Interest::READABLE, || {
+            // SAFETY: `buf` is valid for writes of `buf.len()` bytes on the live fd.
+            let ret = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK,
+                )
+            };
+            if ret < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(ret as usize)
+            }
+        }) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return None,
+        };
+        if n == 0 {
+            return None;
+        }
+        if buf[..n] != ENV_PREAMBLE_MAGIC[..n] {
+            return Some(false);
+        }
+        if n == ENV_PREAMBLE_MAGIC.len() {
+            return Some(true);
+        }
+    }
+}
+
+async fn read_session_env_preamble(stream: &mut UnixStream) -> Option<SessionEnvEntries> {
+    if !peek_env_preamble_magic(stream).await? {
+        return None;
+    }
+    let mut header = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut header))
+        .await
+        .ok()?
+        .ok()?;
+    let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > MAX_ENV_PREAMBLE_BYTES {
+        return None;
+    }
+    let mut payload = vec![0u8; len];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut payload))
+        .await
+        .ok()?
+        .ok()?;
+    Some(parse_session_env_payload(&payload))
+}
+
 fn start_session(stream: UnixStream) -> Session {
     let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     let (read_half, write_half) = stream.into_split();
@@ -355,11 +577,12 @@ fn start_session(stream: UnixStream) -> Session {
         Box::new(write_half) as Box<dyn AsyncWrite + Unpin + Send>
     )));
     let generation = attach_notification_writer(Arc::clone(&writer));
-    // The watcher's debounce loop writes to one connection; give it the new
-    // one.  The client re-registers its watches after reconnecting.
-    match crate::watcher::WatchManager::new(Arc::clone(&writer)) {
-        Ok(manager) => crate::watcher::init(manager),
-        Err(_) => crate::watcher::set_unavailable(),
+    // Release the previous watcher before creating a new one so reconnects
+    // never briefly hold two OS watcher descriptors, and so a failed creation
+    // never leaves the old dead manager installed.
+    crate::watcher::set_unavailable();
+    if let Ok(manager) = crate::watcher::WatchManager::new(Arc::clone(&writer)) {
+        crate::watcher::init(manager);
     }
     daemon_log!("client connected: generation={generation}");
     let task = tokio::spawn({
@@ -418,6 +641,9 @@ async fn end_session(mut session: Session, replaced_in: Option<&str>) {
         daemon_log!("connection teardown timed out; aborting it");
         session.task.abort();
         let _ = session.task.await;
+        // If teardown was aborted before PTY cleanup ran, reap PTYs now so
+        // their push tasks cannot write to the next client's socket.
+        let _ = cleanup_managed_processes().await;
     }
     if let (Some(session_id), Some(pid)) = (replaced_in, session.peer_pid) {
         terminate_replaced_proxy(pid, session_id);
@@ -443,18 +669,18 @@ fn truncate_large_log(session_id: &str) {
     }
 }
 
-/// How long to wait for a client, given CONFIGURED for running processes.
+/// How long to wait for a client, given OPTIONS for running processes.
 /// Finished processes only wait to report their exit; nothing at all leaves
 /// nothing to wait for.
-async fn idle_timeout(configured: Duration) -> Duration {
+async fn idle_timeout(options: &Options) -> Duration {
     let timeout = if has_live_processes().await {
-        configured
+        options.idle_timeout
     } else if has_state() {
-        IDLE_WITH_EXIT_RECORDS
+        options.idle_with_exit_records
     } else {
-        IDLE_WITHOUT_PROCESSES
+        options.idle_without_processes
     };
-    timeout.min(configured)
+    timeout.min(options.idle_timeout)
 }
 
 async fn run_daemon(options: Options) -> ExitCode {
@@ -529,13 +755,17 @@ async fn run_daemon(options: Options) -> ExitCode {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             break "shutdown requested";
         }
-        let idle_deadline = idle_since + idle_timeout(options.idle_timeout).await;
+        let idle_deadline = idle_since + idle_timeout(&options).await;
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    let incoming_env = read_session_env_preamble(&mut stream).await;
                     if let Some(previous) = session.take() {
                         daemon_log!("new client replaces the current connection");
                         end_session(previous, Some(session_id)).await;
+                    }
+                    if let Some(env) = incoming_env {
+                        set_session_env(env);
                     }
                     session = Some(start_session(stream));
                 }
@@ -554,7 +784,14 @@ async fn run_daemon(options: Options) -> ExitCode {
             () = tokio::time::sleep_until(idle_deadline), if session.is_none() => {
                 // The deadline was computed before the sleep; re-evaluate
                 // in case a process exited or started meanwhile.
-                if idle_since.elapsed() >= idle_timeout(options.idle_timeout).await {
+                if idle_since.elapsed() >= idle_timeout(&options).await {
+                    break "idle timeout";
+                }
+            }
+            () = idle_state_changed(), if session.is_none() => {
+                // Recompute idle_deadline on the next loop iteration (e.g. a
+                // process exited while disconnected, shortening 7d -> 24h/10m).
+                if idle_since.elapsed() >= idle_timeout(&options).await {
                     break "idle timeout";
                 }
             }
@@ -566,6 +803,13 @@ async fn run_daemon(options: Options) -> ExitCode {
     };
 
     daemon_log!("daemon exiting: {reason}");
+    // Stop accepting new clients immediately so connects arriving during
+    // teardown do not sit in the kernel backlog and get silent EOF.
+    drop(listener);
+    let own_pid = format!("{}\n", std::process::id());
+    if std::fs::read_to_string(&pid_path).is_ok_and(|pid| pid == own_pid) {
+        let _ = std::fs::remove_file(&path);
+    }
     PERSIST_PROCESSES.store(false, Ordering::Release);
     if let Some(previous) = session.take() {
         end_session(previous, None).await;
@@ -576,7 +820,6 @@ async fn run_daemon(options: Options) -> ExitCode {
     }
     // A daemon that lost its files to a manual cleanup must not remove a
     // successor's.
-    let own_pid = format!("{}\n", std::process::id());
     if std::fs::read_to_string(&pid_path).is_ok_and(|pid| pid == own_pid) {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&pid_path);
@@ -588,7 +831,7 @@ async fn run_daemon(options: Options) -> ExitCode {
 // --- Connect mode -----------------------------------------------------------
 
 /// Start a detached daemon and wait until it reports readiness or exits.
-async fn start_daemon(options: &Options) -> std::io::Result<()> {
+async fn start_daemon(options: &Options) -> std::io::Result<u8> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
@@ -610,6 +853,10 @@ async fn start_daemon(options: &Options) -> std::io::Result<()> {
         .arg(&options.session_id)
         .arg("--idle-timeout")
         .arg(options.idle_timeout.as_secs().to_string())
+        .arg("--idle-exit-timeout")
+        .arg(options.idle_with_exit_records.as_secs().to_string())
+        .arg("--idle-empty-timeout")
+        .arg(options.idle_without_processes.as_secs().to_string())
         .arg("--ready-fd")
         .arg(child_fd.to_string())
         .stdin(Stdio::null())
@@ -637,7 +884,7 @@ async fn start_daemon(options: &Options) -> std::io::Result<()> {
     if status[0] == BUSY {
         let _ = child.wait();
     }
-    Ok(())
+    Ok(status[0])
 }
 
 async fn connect_with_retry(path: &Path, wait: Duration) -> Option<UnixStream> {
@@ -670,24 +917,52 @@ where
     }
 }
 
+async fn connect_or_start(options: &Options, path: &Path) -> Option<UnixStream> {
+    if let Ok(stream) = UnixStream::connect(path).await {
+        return Some(stream);
+    }
+    let deadline = Instant::now() + CONNECT_RETRY_WAIT;
+    let mut backoff = Duration::from_millis(100);
+    loop {
+        match start_daemon(options).await {
+            Ok(READY) => return connect_with_retry(path, CONNECT_RETRY_WAIT).await,
+            Ok(BUSY) => {
+                // Another daemon holds the lock: either it is still binding
+                // its socket, or it is shutting down after unlinking its
+                // socket.  Try connecting briefly; if the socket stays absent,
+                // loop back to start a fresh daemon once the lock is released.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let slice = remaining.min(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(500));
+                if let Some(stream) = connect_with_retry(path, slice).await {
+                    return Some(stream);
+                }
+            }
+            Ok(_) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return connect_with_retry(path, remaining).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 async fn run_connect(options: Options) -> ExitCode {
     let Some(path) = socket_path(&options.session_id) else {
         return ExitCode::FAILURE;
     };
     // Use the first connection that succeeds: a probe connection would be one
     // more client for the daemon to serve and replace.
-    let stream = match UnixStream::connect(&path).await {
-        Ok(stream) => stream,
-        Err(_) => {
-            if start_daemon(&options).await.is_err() {
-                return ExitCode::FAILURE;
-            }
-            match connect_with_retry(&path, CONNECT_RETRY_WAIT).await {
-                Some(stream) => stream,
-                None => return ExitCode::FAILURE,
-            }
-        }
+    let Some(mut stream) = connect_or_start(&options, &path).await else {
+        return ExitCode::FAILURE;
     };
+    let preamble = encode_session_env_preamble();
+    if stream.write_all(&preamble).await.is_err() || stream.flush().await.is_err() {
+        return ExitCode::FAILURE;
+    }
     let (socket_read, socket_write) = stream.into_split();
     tokio::select! {
         () = copy_flushing(tokio::io::stdin(), socket_write) => {}

@@ -270,6 +270,8 @@ pub(super) fn do_fork_exec(params: PtyStartParams) -> Result<PtyStartupGuard, Rp
         cmd.current_dir(expand_tilde(cwd));
     }
 
+    crate::daemon::apply_session_env_std(&mut cmd);
+
     if params.clear_env {
         cmd.env_clear();
     }

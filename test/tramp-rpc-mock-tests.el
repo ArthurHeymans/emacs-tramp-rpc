@@ -10022,7 +10022,7 @@ non-persistent transport are not the daemon's to keep."
       (should (equal (with-temp-buffer
                        (insert-file-contents (expand-file-name uuid dir))
                        (buffer-string))
-                     (format "%d %s\n" (emacs-pid) (system-name)))))))
+                     (format "%d %s\n" (emacs-pid) (tramp-rpc--local-host-id)))))))
 
 (ert-deftest tramp-rpc-mock-test-persist-session-id-of-exited-emacs-is-reused ()
   "A new Emacs takes over the session ID of an Emacs that is gone."
@@ -10031,7 +10031,7 @@ non-persistent transport are not the daemon's to keep."
           (dead (let ((p (start-process "tramp-rpc-dead" nil "true")))
                   (while (process-live-p p) (accept-process-output p 0.05))
                   (process-id p))))
-      (write-region (format "%d %s\n" dead (system-name)) nil file nil 'silent)
+      (write-region (format "%d %s\n" dead (tramp-rpc--local-host-id)) nil file nil 'silent)
       (should (equal (tramp-rpc--session-uuid) "0123456789ab"))
       (should (equal (directory-files dir nil "\\`[^.]") '("0123456789ab")))
       (should (string-prefix-p (format "%d " (emacs-pid))
@@ -10045,7 +10045,7 @@ non-persistent transport are not the daemon's to keep."
 (ert-deftest tramp-rpc-mock-test-persist-session-id-of-running-emacs-is-kept ()
   "The session ID of a running Emacs, or of another host, is never taken."
   (tramp-rpc-mock-test--with-session-dir dir
-    (write-region (format "%d %s\n" (emacs-pid) (system-name))
+    (write-region (format "%d %s\n" (emacs-pid) (tramp-rpc--local-host-id))
                   nil (expand-file-name "aaaaaaaaaaaa" dir) nil 'silent)
     (write-region "1 some-other-host\n"
                   nil (expand-file-name "bbbbbbbbbbbb" dir) nil 'silent)
@@ -10057,13 +10057,25 @@ non-persistent transport are not the daemon's to keep."
 (ert-deftest tramp-rpc-mock-test-persist-session-id-from-remote-buffer ()
   "Claiming from a remote `default-directory' checks owners locally."
   (tramp-rpc-mock-test--with-session-dir dir
-    (write-region (format "%d %s\n" (emacs-pid) (system-name))
+    (write-region (format "%d %s\n" (emacs-pid) (tramp-rpc--local-host-id))
                   nil (expand-file-name "aaaaaaaaaaaa" dir) nil 'silent)
     (let ((default-directory "/rpc:persist:/tmp/"))
       (cl-letf (((symbol-function 'tramp-rpc-file-name-handler)
                  (lambda (operation &rest _)
                    (error "Remote %s while claiming a session" operation))))
         (should-not (equal (tramp-rpc--session-uuid) "aaaaaaaaaaaa"))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-session-id-includes-protocol-revision ()
+  "Bumping `tramp-rpc-protocol-revision' changes the daemon session ID for the same path."
+  (let* ((vec (tramp-dissect-file-name "/rpc:persist-rev:/tmp/"))
+         (tramp-rpc--session-uuid "0123456789ab")
+         (id1 (let ((tramp-rpc-protocol-revision 1))
+                (tramp-rpc--persist-session-id vec "/usr/local/bin/tramp-rpc-server")))
+         (id2 (let ((tramp-rpc-protocol-revision 2))
+                (tramp-rpc--persist-session-id vec "/usr/local/bin/tramp-rpc-server"))))
+    (should-not (equal id1 id2))
+    (should (string-prefix-p (tramp-rpc--persist-session-prefix vec) id1))
+    (should (string-prefix-p (tramp-rpc--persist-session-prefix vec) id2))))
 
 (ert-deftest tramp-rpc-mock-test-persist-session-id-without-directory ()
   "An unwritable session directory still yields a fresh session ID."
@@ -10249,6 +10261,167 @@ non-persistent transport are not the daemon's to keep."
     (let ((args (tramp-rpc--ssh-option-args)))
       (should (< (cl-position "ConnectTimeout=30" args :test #'equal)
                  (cl-position "ConnectTimeout=10" args :test #'equal))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-probe-honors-user-ssh-options ()
+  "Probe SSH command places user `tramp-rpc-ssh-options' before defaults."
+  (let* ((vec (tramp-dissect-file-name "/rpc:probe-opts:/tmp/"))
+         (tramp-rpc-ssh-options '("ConnectTimeout=30"))
+         (cmd (tramp-rpc--ssh-probe-command vec)))
+    (should (< (cl-position "ConnectTimeout=30" cmd :test #'equal)
+               (cl-position "ConnectTimeout=10" cmd :test #'equal)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-suspend-preserves-queued-stdin ()
+  "Queued stdin writes survive transport loss and replay after reattach."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (new "persist-new")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-stdin:/tmp/"))
+           (old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
+           (new-conn (tramp-rpc-mock-test--transport new vec nil t))
+           (sent nil))
+      (tramp-rpc-mock-test--track-relay relay vec 7 old)
+      (process-put relay :tramp-rpc-connection old-conn)
+      (let ((qkey (tramp-rpc--process-write-queue-key vec 7 old)))
+        (process-put relay :tramp-rpc-write-queue-key qkey)
+        (puthash qkey
+                 (list :vec vec :pid 7 :connection old-conn
+                       :connection-process old :owner-process relay
+                       :current "first\n" :current-seq 1
+                       :pending (list (list :vec vec :pid 7 :data "second\n" :seq 2))
+                       :writing t)
+                 tramp-rpc--process-write-queues))
+      (cl-letf (((symbol-function 'tramp-rpc--persist-schedule-reconnect) #'ignore))
+        (tramp-rpc--cleanup-async-processes vec old))
+      (should (process-get relay :tramp-rpc-suspended))
+      (should (= 2 (length (process-get relay :tramp-rpc-suspended-writes))))
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec _method _params _conn) '((missing . []))))
+                ((symbol-function 'tramp-rpc--get-connection)
+                 (lambda (_vec) new-conn))
+                ((symbol-function 'tramp-rpc--call-async)
+                 (lambda (_vec method params cb _conn)
+                   (when (equal method "process.write")
+                     (push (cons (alist-get 'seq params)
+                                 (tramp-rpc--binary-bytes (alist-get 'data params)))
+                           sent))
+                   (funcall cb '(:result t)))))
+        (tramp-rpc--reattach-persisted-processes vec new-conn))
+      (should-not (process-get relay :tramp-rpc-suspended-writes))
+      (should (equal (nreverse sent) '((1 . "first\n") (2 . "second\n")))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-exiting-relay-keeps-real-exit-status ()
+  "A relay with a pending/received remote exit is not suspended or clobbered to -1."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (new "persist-new")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-exit:/tmp/"))
+           (_old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
+           (new-conn (tramp-rpc-mock-test--transport new vec nil t))
+           (listed nil))
+      (tramp-rpc-mock-test--track-relay relay vec 7 old)
+      (process-put relay :tramp-rpc-exit-code 42)
+      (process-put relay :tramp-rpc-remote-exited t)
+      (cl-letf (((symbol-function 'tramp-rpc--persist-schedule-reconnect)
+                 (lambda (&rest _) (error "Must not schedule reconnect"))))
+        (tramp-rpc--cleanup-async-processes vec old))
+      (should-not (process-get relay :tramp-rpc-suspended))
+      (should (equal (process-get relay :tramp-rpc-exit-code) 42))
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec _method params _conn)
+                   (setq listed (alist-get 'processes params))
+                   '((missing . [])))))
+        (tramp-rpc--reattach-persisted-processes vec new-conn))
+      (should (equal listed []))
+      (should (equal (process-get relay :tramp-rpc-exit-code) 42)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-takeover-race-rechecks-claim ()
+  "Concurrent session takeover does not steal a file recreated by another Emacs."
+  (let* ((dir (make-temp-file "tramp-rpc-session-race" t))
+         (file (expand-file-name "deadbeef1234" dir))
+         (other-owner (format "%d %s\n" (emacs-pid) (system-name)))
+         (orig-rename (symbol-function 'rename-file)))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "999999999 other-dead\n"))
+          (cl-letf (((symbol-function 'tramp-rpc--session-owner-live-p)
+                     (lambda (content) (equal content other-owner)))
+                    ((symbol-function 'rename-file)
+                     (lambda (src dst &optional ok)
+                       ;; Simulate Emacs A finishing takeover before B's rename runs.
+                       (when (equal src file)
+                         (with-temp-file file (insert other-owner)))
+                       (funcall orig-rename src dst ok))))
+            (should-not (tramp-rpc--take-over-session file "12345 host\n")))
+          ;; Emacs A's owner file must be restored intact.
+          (should (equal (with-temp-buffer
+                           (insert-file-contents file)
+                           (buffer-string))
+                         other-owner)))
+      (delete-directory dir t))))
+
+(ert-deftest tramp-rpc-mock-test-persist-resume-non-essential-does-not-block ()
+  "Writing to a suspended relay under `non-essential' schedules reconnect without blocking."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-noness:/tmp/"))
+           (_old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
+           (scheduled nil))
+      (tramp-rpc-mock-test--track-relay relay vec 7 old)
+      (tramp-rpc--suspend-relay relay (gethash relay tramp-rpc--async-processes))
+      (cl-letf (((symbol-function 'tramp-rpc--ensure-connection)
+                 (lambda (&rest _) (error "Must not block in non-essential")))
+                ((symbol-function 'tramp-rpc--persist-schedule-reconnect)
+                 (lambda (_v &optional _a) (setq scheduled t))))
+        (let ((non-essential t))
+          (should-error (tramp-rpc--persist-resume relay)
+                        :type 'remote-file-error)))
+      (should scheduled))))
+
+(ert-deftest tramp-rpc-mock-test-persist-resume-from-timer-fails-fast ()
+  "Calling `tramp-rpc--persist-resume' from a timer with a pending reconnect does not block."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-timer:/tmp/"))
+           (key (tramp-rpc--connection-key vec))
+           (_old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
+           (ran nil)
+           (errored nil)
+           (dummy-timer (run-at-time 600 nil #'ignore)))
+      (unwind-protect
+          (progn
+            (tramp-rpc-mock-test--track-relay relay vec 7 old)
+            (tramp-rpc--suspend-relay relay (gethash relay tramp-rpc--async-processes))
+            (puthash key (list :vec vec :attempt 0 :timer dummy-timer)
+                     tramp-rpc--persist-reconnects)
+            (cl-letf (((symbol-function 'tramp-rpc--ensure-connection)
+                       (lambda (&rest _) (error "Must not block from timer"))))
+              (let ((this-command 'some-previous-command))
+                (run-at-time
+                 0 nil
+                 (lambda ()
+                   (setq ran t)
+                   (condition-case err
+                       (tramp-rpc--persist-resume relay)
+                     (remote-file-error (setq errored err)))))
+                (let ((deadline (+ (float-time) 1.0)))
+                  (while (and (not ran) (< (float-time) deadline))
+                    (accept-process-output nil 0.01)))))
+            (should ran)
+            (should errored))
+        (cancel-timer dummy-timer)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-kill-suspended-relay-offline-deletes-it ()
+  "`signal-process' with SIGKILL on a suspended relay deletes it when offline."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-kill-off:/tmp/"))
+           (_old-conn (tramp-rpc-mock-test--transport old vec :transport-death t)))
+      (tramp-rpc-mock-test--track-relay relay vec 7 old)
+      (tramp-rpc--suspend-relay relay (gethash relay tramp-rpc--async-processes))
+      (cl-letf (((symbol-function 'tramp-rpc--persist-resume)
+                 (lambda (_p) (signal 'remote-file-error '("offline")))))
+        (should (eql 0 (tramp-rpc-handle-signal-process relay 9))))
+      (should-not (process-live-p relay)))))
 
 (provide 'tramp-rpc-mock-tests)
 ;;; tramp-rpc-mock-tests.el ends here

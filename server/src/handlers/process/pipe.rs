@@ -233,6 +233,9 @@ pub(super) struct ManagedProcess {
     pub(super) stderr: Arc<Mutex<Option<ChildStderr>>>,
     pub(super) output_push: Option<OutputPush>,
     pub(super) terminating: bool,
+    /// Highest client-supplied write sequence number applied to `stdin`, used
+    /// to deduplicate an in-flight `process.write` replayed after a reconnect.
+    pub(super) last_write_seq: Arc<StdMutex<u64>>,
 }
 
 // ============================================================================
@@ -289,6 +292,7 @@ impl ChildSpec {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
+        crate::daemon::apply_session_env_tokio(&mut cmd);
         if self.clear_env {
             cmd.env_clear();
         }
@@ -526,6 +530,7 @@ pub async fn start(params: Value) -> HandlerResult {
         cmd.current_dir(cwd);
     }
 
+    crate::daemon::apply_session_env_tokio(&mut cmd);
     if params.clear_env {
         cmd.env_clear();
     }
@@ -577,6 +582,7 @@ pub async fn start(params: Value) -> HandlerResult {
         child_pid,
         output_push: None,
         terminating: false,
+        last_write_seq: Arc::new(StdMutex::new(0)),
     };
 
     get_process_map().lock().await.insert(pid, managed);
@@ -602,6 +608,11 @@ pub async fn write(params: Value) -> HandlerResult {
         /// Binary data to write
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+        /// Optional monotonic per-process write sequence for reconnect replay
+        /// deduplication: a write with `seq <= last_write_seq` was already
+        /// applied before the transport died and is acknowledged as a no-op.
+        #[serde(default)]
+        seq: Option<u64>,
     }
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -609,21 +620,26 @@ pub async fn write(params: Value) -> HandlerResult {
     // Data is already binary, no decoding needed!
     let data = params.data;
 
-    let stdin = {
+    let (stdin, last_write_seq) = {
         let processes = get_process_map().lock().await;
-        processes
-            .get(&params.pid)
-            .ok_or_else(|| {
-                RpcError::process_error_with_kind(
-                    format!("Process not found: {}", params.pid),
-                    "not_found",
-                )
-            })?
-            .stdin
-            .clone()
+        let managed = processes.get(&params.pid).ok_or_else(|| {
+            RpcError::process_error_with_kind(
+                format!("Process not found: {}", params.pid),
+                "not_found",
+            )
+        })?;
+        (managed.stdin.clone(), managed.last_write_seq.clone())
     };
 
     let mut stdin_guard = stdin.lock().await;
+    if let Some(seq) = params.seq
+        && seq > 0
+        && *last_write_seq.lock().expect("last_write_seq lock") >= seq
+    {
+        return Ok(msgpack_map! {
+            "written" => data.len()
+        });
+    }
     let Some(stdin) = stdin_guard.as_mut() else {
         return Err(RpcError::process_error_with_kind(
             format!("Process stdin is closed: {}", params.pid),
@@ -634,6 +650,17 @@ pub async fn write(params: Value) -> HandlerResult {
         .write_all(&data)
         .await
         .map_err(|e| RpcError::process_error(format!("Failed to write to stdin: {e}")))?;
+    // Note: if `end_session` aborts this task between `write_all` completing
+    // and updating `last_write_seq` below, a reconnect replay would duplicate
+    // this write (extremely narrow window; `write_all` is the last await).
+    if let Some(seq) = params.seq
+        && seq > 0
+    {
+        let mut last = last_write_seq.lock().expect("last_write_seq lock");
+        if seq > *last {
+            *last = seq;
+        }
+    }
 
     Ok(msgpack_map! {
         "written" => data.len()
@@ -1142,12 +1169,13 @@ pub(super) async fn discard_pipe_process(pid: u32, reason: Option<String>) {
         }
         None => crate::daemon::daemon_log!("discarding pid={pid}: no client holds it"),
     }
-    if terminate_pipe_process(pid, libc::SIGTERM, true)
-        .await
-        .is_ok()
-    {
-        get_process_map().lock().await.remove(&pid);
+    if let Err(error) = terminate_pipe_process(pid, libc::SIGTERM, true).await {
+        crate::daemon::daemon_log!("discarding pid={pid} failed: {}", error.message);
     }
+    // Remove and reap in background if still alive so a failed discard never
+    // leaves an unreachable live entry pinning the daemon's idle timeout.
+    retire_pipe_process(pid).await;
+    persist::notify_idle_state_changed();
 }
 
 /// Kill an async process and reap its direct child.
@@ -1210,15 +1238,26 @@ pub async fn kill(params: Value) -> HandlerResult {
         }
         return Err(error);
     }
-    // SIGKILL removed the entry, so no push task can report this exit.  Also
-    // report it when the push had not started yet.
+    // SIGKILL removed the entry, so no push task can report this exit.  In
+    // persistent mode route the exit through the output log so any unacked
+    // output is delivered before the exit and the exit is replayed on
+    // reconnect if this transport is dying.
     if signal == libc::SIGKILL {
-        persist::forget(params.pid);
         let status = shared_exit_status
             .as_ref()
             .and_then(|status| *status.lock().expect("shared pipe exit status lock"))
             .unwrap_or_else(|| ExitStatus::from_raw(signal));
-        send_exit_notification(params.pid, Some(status)).await;
+        if let Some(log) = persist::log_for(params.pid) {
+            crate::daemon::daemon_log!(
+                "process.exit: pid={} {}",
+                params.pid,
+                super::push::describe_exit(Some(status))
+            );
+            log.finish(Some(status));
+            persist::wake_sender();
+        } else {
+            send_exit_notification(params.pid, Some(status)).await;
+        }
     }
     Ok(Value::Boolean(true))
 }

@@ -552,10 +552,10 @@ reports those processes as ended with an unknown status.
 
 A suspended process that is deleted locally is terminated on the remote
 host at the next connection.  Emacs shows in =*Messages*= which Lisp code
-deleted it and passes that reason on to the daemon log.  PTY processes and
-explicit disconnects (~tramp-cleanup-connection~,
-~tramp-cleanup-all-connections~) still terminate remote processes, and
-exiting Emacs shuts its daemons down.
+deleted it and passes that reason on to the daemon log.  PTY processes do
+not persist across connection loss or takeover, explicit disconnects
+(~tramp-cleanup-connection~, ~tramp-cleanup-all-connections~) still
+terminate remote processes, and exiting Emacs shuts its daemons down.
 
 Exiting Emacs cannot reach a daemon whose connection was already lost, and
 a crashed Emacs reaches none.  To clean those up, each Emacs records the
@@ -581,6 +581,16 @@ connection was lost is logged as =discarding pid=N: no client holds it;
 reason=relay ended in Emacs while disconnected; ...= when Emacs
 reconnects.  The socket path must fit the platform's Unix socket limit
 (about 100 bytes), so a very long remote =$HOME= prevents persistence.
+
+** Remote PATH lookup
+
+By default (~tramp-rpc-own-remote-path-from-server~ non-nil),
+~tramp-own-remote-path~ uses the ~PATH~ reported by ~system.info~ instead of
+spawning a login shell on the remote host.  In persistent daemon mode this
+reflects the ~PATH~ inherited from the SSH session that started the daemon.
+Set ~tramp-rpc-own-remote-path-from-server~ to ~nil~ if your remote ~PATH~ is
+only extended by login-shell startup files (e.g. =~/.profile= or
+=~/.bash_profile=).
 
 * Troubleshooting
 

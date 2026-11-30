@@ -343,6 +343,16 @@ where
 
     let (sender, mut frames) = mpsc::channel(FRAME_CHANNEL_SIZE);
     let frame_reader = tokio::spawn(read_frames(reader, sender, errors.clone(), MAX_FRAME_SIZE));
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut error_writer_guard = AbortOnDrop(Some(error_writer));
+    let mut frame_reader_guard = AbortOnDrop(Some(frame_reader));
 
     let mut tasks: JoinSet<()> = JoinSet::new();
     let admissions = Admissions::default();
@@ -402,7 +412,9 @@ where
     // let such a task hold EOF teardown forever; the second managed-child
     // cleanup below still catches registrations completed before this deadline.
     drain_tasks_for(&mut tasks, EOF_TASK_JOIN_WAIT).await;
-    frame_reader.abort();
+    if let Some(frame_reader) = frame_reader_guard.0.take() {
+        frame_reader.abort();
+    }
     // A request can register a child after the first map snapshot while its
     // task is being joined or aborted.  The second pass closes that race.
     #[cfg(test)]
@@ -417,7 +429,13 @@ where
     }
     let cleanup_result = handlers::cleanup_managed_processes().await;
     drop(errors);
-    let _ = tokio::time::timeout(EOF_TASK_JOIN_WAIT, error_writer).await;
+    if let Some(mut error_writer) = error_writer_guard.0.take()
+        && tokio::time::timeout(EOF_TASK_JOIN_WAIT, &mut error_writer)
+            .await
+            .is_err()
+    {
+        error_writer.abort();
+    }
     cleanup_result?;
     if output_failed {
         Err(RpcError::internal_error("RPC output disconnected"))

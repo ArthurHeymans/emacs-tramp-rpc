@@ -75,6 +75,10 @@ struct LogState {
     exit_sent: bool,
     /// Client generation the log is delivered to.
     attached_generation: u64,
+    /// Incremented on every `attach` (including same-generation reattaches) so
+    /// an in-flight `mark_sent` from before the reattach cannot corrupt byte
+    /// accounting or skip reset chunks.
+    attach_epoch: u64,
 }
 
 pub(super) struct OutputLog {
@@ -100,6 +104,7 @@ impl OutputLog {
                 finished: None,
                 exit_sent: false,
                 attached_generation: generation,
+                attach_epoch: 0,
             }),
             space: Notify::new(),
         }
@@ -132,6 +137,8 @@ impl OutputLog {
         let mut state = self.state();
         if state.finished.is_none() {
             state.finished = Some(status);
+            drop(state);
+            notify_idle_state_changed();
         }
     }
 
@@ -144,30 +151,33 @@ impl OutputLog {
     }
 
     /// Next item for GENERATION, or `None` when nothing is pending for it.
-    fn next_delivery(&self, generation: u64) -> Option<Delivery> {
+    /// Returns the `attach_epoch` captured alongside the item so `mark_sent`
+    /// ignores deliveries whose state was reset by a concurrent `attach`.
+    fn next_delivery(&self, generation: u64) -> Option<(u64, Delivery)> {
         let state = self.state();
         if state.attached_generation != generation {
             return None;
         }
+        let epoch = state.attach_epoch;
         let sent = state.sent_seq;
         let start = state.chunks.partition_point(|chunk| chunk.seq <= sent);
         if let Some(chunk) = state.chunks.get(start) {
-            return Some(Delivery::Output(
-                chunk.seq,
-                chunk.stdout.clone(),
-                chunk.stderr.clone(),
+            return Some((
+                epoch,
+                Delivery::Output(chunk.seq, chunk.stdout.clone(), chunk.stderr.clone()),
             ));
         }
         match state.finished {
-            Some(status) if !state.exit_sent => Some(Delivery::Exit(status)),
+            Some(status) if !state.exit_sent => Some((epoch, Delivery::Exit(status))),
             _ => None,
         }
     }
 
-    fn mark_sent(&self, generation: u64, delivery: &Delivery) {
+    fn mark_sent(&self, generation: u64, epoch: u64, delivery: &Delivery) {
         let mut state = self.state();
-        // A reattach may have re-targeted the log while the write was pending.
-        if state.attached_generation != generation {
+        // A reattach (even on the same generation) may have reset the log while
+        // the write was pending.
+        if state.attached_generation != generation || state.attach_epoch != epoch {
             return;
         }
         match delivery {
@@ -193,7 +203,10 @@ impl OutputLog {
             let front = state.chunks.pop_front().expect("front chunk");
             state.retained_bytes -= front.len();
         }
-        let done = exit && state.exit_sent;
+        // Only require `finished.is_some()` when `exit` is acknowledged: if a
+        // reattach reset `exit_sent` just before an already-in-flight exit ack
+        // arrived, the client has already observed the exit.
+        let done = exit && (state.exit_sent || state.finished.is_some());
         drop(state);
         self.space.notify_one();
         done
@@ -213,6 +226,7 @@ impl OutputLog {
         state.sent_seq = since;
         state.exit_sent = false;
         state.attached_generation = generation;
+        state.attach_epoch = state.attach_epoch.wrapping_add(1);
         drop(state);
         self.space.notify_one();
     }
@@ -238,13 +252,28 @@ pub(super) fn log_for(pid: u32) -> Option<Arc<OutputLog>> {
 }
 
 pub(super) fn forget(pid: u32) {
-    logs().remove(&pid);
+    if logs().remove(&pid).is_some() {
+        notify_idle_state_changed();
+    }
 }
 
 /// True while any output log exists, including exit records of finished
 /// processes not yet delivered.
 pub fn has_state() -> bool {
     !logs().is_empty()
+}
+
+static IDLE_STATE_CHANGED: Notify = Notify::const_new();
+
+/// Wake the daemon loop to recompute its idle deadline when a process exits or
+/// its log is removed while disconnected.
+pub(super) fn notify_idle_state_changed() {
+    IDLE_STATE_CHANGED.notify_one();
+}
+
+/// Wait until a persistent process finishes or its state is removed.
+pub async fn idle_state_changed() {
+    IDLE_STATE_CHANGED.notified().await;
 }
 
 static SENDER_WAKE: Notify = Notify::const_new();
@@ -283,7 +312,7 @@ async fn deliver(writer: &WriterHandle, generation: u64) {
             .collect();
         let mut progressed = false;
         for (pid, log) in attached {
-            let Some(delivery) = log.next_delivery(generation) else {
+            let Some((epoch, delivery)) = log.next_delivery(generation) else {
                 continue;
             };
             let written = match &delivery {
@@ -303,7 +332,7 @@ async fn deliver(writer: &WriterHandle, generation: u64) {
             if written.is_err() {
                 return;
             }
-            log.mark_sent(generation, &delivery);
+            log.mark_sent(generation, epoch, &delivery);
             progressed = true;
         }
         if !progressed {
@@ -420,14 +449,29 @@ pub async fn reattach(params: Value) -> HandlerResult {
     let known: HashSet<u32> = snapshot.iter().map(|(pid, _)| *pid).collect();
 
     let mut orphans = Vec::new();
+    let mut reattached_pids = Vec::new();
     for (pid, log) in &snapshot {
         if let Some(since) = wanted.get(pid) {
             log.attach(generation, *since);
+            reattached_pids.push(*pid);
         } else if log.attached_generation() != generation {
             if log.is_finished() {
                 forget(*pid);
             } else {
                 orphans.push(*pid);
+            }
+        }
+    }
+    // Ensure every listed live process has an output push (covers an abort
+    // between `process.start`'s response write and `start_output_push`).
+    if !reattached_pids.is_empty() {
+        let mut processes = get_process_map().lock().await;
+        for pid in reattached_pids {
+            if let Some(managed) = processes.get_mut(&pid)
+                && !managed.terminating
+                && managed.output_push.is_none()
+            {
+                managed.output_push = Some(super::push::new_pipe_push(pid));
             }
         }
     }
@@ -473,17 +517,17 @@ mod tests {
         log.push(b"a".to_vec(), Vec::new());
         log.push(Vec::new(), b"b".to_vec());
         assert!(log.next_delivery(2).is_none());
-        let first = log.next_delivery(1).expect("first chunk");
+        let (e1, first) = log.next_delivery(1).expect("first chunk");
         assert!(matches!(first, Delivery::Output(1, ..)));
-        log.mark_sent(1, &first);
-        let second = log.next_delivery(1).expect("second chunk");
+        log.mark_sent(1, e1, &first);
+        let (e2, second) = log.next_delivery(1).expect("second chunk");
         assert!(matches!(second, Delivery::Output(2, ..)));
-        log.mark_sent(1, &second);
+        log.mark_sent(1, e2, &second);
         assert!(log.next_delivery(1).is_none());
         log.finish(None);
-        let exit = log.next_delivery(1).expect("exit");
+        let (e3, exit) = log.next_delivery(1).expect("exit");
         assert!(matches!(exit, Delivery::Exit(None)));
-        log.mark_sent(1, &exit);
+        log.mark_sent(1, e3, &exit);
         assert!(log.next_delivery(1).is_none());
     }
 
@@ -494,20 +538,20 @@ mod tests {
             log.push(vec![byte], Vec::new());
         }
         log.finish(None);
-        while let Some(delivery) = log.next_delivery(1) {
-            log.mark_sent(1, &delivery);
+        while let Some((epoch, delivery)) = log.next_delivery(1) {
+            log.mark_sent(1, epoch, &delivery);
         }
         log.attach(2, 1);
         assert_eq!(chunk_seqs(&log), vec![2, 3]);
         assert_eq!(log.state().unsent_bytes, 2);
         let mut seqs = Vec::new();
         let mut exit = false;
-        while let Some(delivery) = log.next_delivery(2) {
+        while let Some((epoch, delivery)) = log.next_delivery(2) {
             match &delivery {
                 Delivery::Output(seq, ..) => seqs.push(*seq),
                 Delivery::Exit(_) => exit = true,
             }
-            log.mark_sent(2, &delivery);
+            log.mark_sent(2, epoch, &delivery);
         }
         assert_eq!(seqs, vec![2, 3]);
         assert!(exit);
@@ -518,7 +562,7 @@ mod tests {
         let log = OutputLog::new(1);
         log.push(b"x".to_vec(), Vec::new());
         log.attach(2, 99);
-        let delivery = log.next_delivery(2).expect("unsent chunk survives");
+        let (_, delivery) = log.next_delivery(2).expect("unsent chunk survives");
         assert!(matches!(delivery, Delivery::Output(1, ..)));
     }
 
@@ -528,8 +572,8 @@ mod tests {
         for byte in *b"123" {
             log.push(vec![byte], Vec::new());
         }
-        while let Some(delivery) = log.next_delivery(1) {
-            log.mark_sent(1, &delivery);
+        while let Some((epoch, delivery)) = log.next_delivery(1) {
+            log.mark_sent(1, epoch, &delivery);
         }
         assert_eq!(chunk_seqs(&log), vec![1, 2, 3], "written is not received");
         assert!(!log.ack(2, false));
@@ -537,7 +581,7 @@ mod tests {
         log.attach(2, 2);
         assert!(matches!(
             log.next_delivery(2),
-            Some(Delivery::Output(3, ..))
+            Some((_, Delivery::Output(3, ..)))
         ));
     }
 
@@ -554,8 +598,8 @@ mod tests {
         let log = OutputLog::new(1);
         log.push(b"x".to_vec(), Vec::new());
         log.finish(None);
-        while let Some(delivery) = log.next_delivery(1) {
-            log.mark_sent(1, &delivery);
+        while let Some((epoch, delivery)) = log.next_delivery(1) {
+            log.mark_sent(1, epoch, &delivery);
         }
         assert!(!log.ack(1, false));
         assert!(log.ack(1, true));
@@ -566,8 +610,8 @@ mod tests {
         let log = OutputLog::new(1);
         log.push(vec![0u8; PENDING_CAP_BYTES], Vec::new());
         assert!(!log.has_space());
-        let delivery = log.next_delivery(1).expect("chunk");
-        log.mark_sent(1, &delivery);
+        let (epoch, delivery) = log.next_delivery(1).expect("chunk");
+        log.mark_sent(1, epoch, &delivery);
         assert!(!log.has_space(), "written but unacknowledged");
         log.ack(1, false);
         assert!(log.has_space());
@@ -577,10 +621,44 @@ mod tests {
     fn stale_generation_cannot_mark_sent() {
         let log = OutputLog::new(1);
         log.push(b"x".to_vec(), Vec::new());
-        let delivery = log.next_delivery(1).expect("chunk");
+        let (epoch, delivery) = log.next_delivery(1).expect("chunk");
         log.attach(2, 0);
-        log.mark_sent(1, &delivery);
+        log.mark_sent(1, epoch, &delivery);
         assert_eq!(log.state().sent_seq, 0);
         assert!(log.next_delivery(2).is_some());
+    }
+
+    #[test]
+    fn same_generation_reattach_during_inflight_write_preserves_accounting() {
+        let log = OutputLog::new(1);
+        log.push(b"aa".to_vec(), Vec::new());
+        log.push(b"bbb".to_vec(), Vec::new());
+        let (e1, d1) = log.next_delivery(1).expect("first");
+        log.mark_sent(1, e1, &d1);
+        // Second chunk is in flight when a same-generation reattach resets since=0.
+        let (e2, d2) = log.next_delivery(1).expect("second");
+        log.attach(1, 0);
+        // In-flight mark_sent from before attach must be ignored.
+        log.mark_sent(1, e2, &d2);
+        assert_eq!(log.state().sent_seq, 0);
+        assert_eq!(log.state().retained_bytes, 0);
+        assert_eq!(log.state().unsent_bytes, 5);
+        // Replaying and acking both chunks must not underflow.
+        while let Some((epoch, delivery)) = log.next_delivery(1) {
+            log.mark_sent(1, epoch, &delivery);
+        }
+        assert!(!log.ack(2, false));
+        assert_eq!(log.state().retained_bytes, 0);
+        assert_eq!(log.state().unsent_bytes, 0);
+    }
+
+    #[test]
+    fn exit_ack_after_reattach_reset_still_releases_finished_log() {
+        let log = OutputLog::new(1);
+        log.finish(None);
+        let (e1, exit) = log.next_delivery(1).expect("exit");
+        log.mark_sent(1, e1, &exit);
+        log.attach(1, 0);
+        assert!(log.ack(0, true));
     }
 }

@@ -254,8 +254,20 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
                    vec pid sigcode connection reason))))
               0) ; Return 0 for success.
           (error
-           (message "tramp-rpc: Error signaling process: %s" err)
-           -1))))))
+           ;; If the user asked to forcibly kill a suspended pipe relay and
+           ;; reconnecting failed, delete the local relay so its sentinel
+           ;; records the discard for the next reattach rather than silently
+           ;; leaving the process running.
+           (if (and rpc-process
+                    (process-get rpc-process :tramp-rpc-suspended)
+                    (not (process-get rpc-process :tramp-rpc-pty))
+                    (memq sigcode '(9 KILL SIGKILL))
+                    (process-live-p rpc-process))
+               (progn
+                 (delete-process rpc-process)
+                 0)
+             (message "tramp-rpc: Error signaling process: %s" err)
+             -1)))))))
 
 (defun tramp-rpc-handle-interrupt-process (&optional process current-group)
   "Interrupt TRAMP-RPC PROCESS remotely, for `interrupt-process-functions'.

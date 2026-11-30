@@ -227,12 +227,56 @@ and daemons of an older server build are shut down."
 Each Emacs session talks to its own remote daemons.  See
 `tramp-rpc-persist-session-directory'.")
 
+(defvar tramp-rpc--local-host-id nil
+  "Cached stable identifier for this local machine, or nil until first needed.")
+
+(defun tramp-rpc--read-trimmed-file (file)
+  "Return the trimmed contents of FILE, or nil if unreadable or empty."
+  (condition-case nil
+      (when (file-readable-p file)
+        (let ((text (string-trim
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string)))))
+          (and (not (string-empty-p text)) text)))
+    (file-error nil)))
+
+(defun tramp-rpc--compute-local-host-id ()
+  "Return a stable, whitespace-free identifier for this local machine.
+Unlike `system-name', this does not change on macOS when DHCP or VPN
+changes the hostname.  Falls back to `system-name'."
+  (let* ((default-directory (expand-file-name "~/"))
+         (raw
+          (or
+           ;; Linux / systemd / D-Bus machine-id.
+           (tramp-rpc--read-trimmed-file "/etc/machine-id")
+           (tramp-rpc--read-trimmed-file "/var/lib/dbus/machine-id")
+           ;; BSD hostid.
+           (tramp-rpc--read-trimmed-file "/etc/hostid")
+           ;; macOS hardware platform UUID (stable across DHCP/VPN).
+           (when (eq system-type 'darwin)
+             (condition-case nil
+                 (with-temp-buffer
+                   (when (eql 0 (call-process "ioreg" nil t nil
+                                              "-rd1" "-c" "IOPlatformExpertDevice"))
+                     (goto-char (point-min))
+                     (when (re-search-forward "\"IOPlatformUUID\"[[:space:]]*=[[:space:]]*\"\\([^\"]+\\)\"" nil t)
+                       (match-string 1))))
+               (error nil)))
+           (system-name))))
+    (replace-regexp-in-string "[ \t\n\r]+" "_" raw)))
+
+(defun tramp-rpc--local-host-id ()
+  "Return a cached stable identifier for this local machine."
+  (or tramp-rpc--local-host-id
+      (setq tramp-rpc--local-host-id (tramp-rpc--compute-local-host-id))))
+
 (defun tramp-rpc--session-owner-live-p (owner)
   "Return non-nil when OWNER, a \"PID HOST\" string, may still run.
 An owner on another host cannot be checked and counts as live."
   (pcase (split-string owner " " t "[ \t\n]+")
     (`(,pid ,host)
-     (or (not (equal host (system-name)))
+     (or (not (equal host (tramp-rpc--local-host-id)))
          (let ((comm (alist-get 'comm (process-attributes (string-to-number pid)))))
            (and comm (string-match-p "emacs" (downcase comm))))))
     (_ nil)))
@@ -255,13 +299,28 @@ it over first."
               ((not (tramp-rpc--session-owner-live-p previous)))
               (claim (format "%s.%d" file (emacs-pid))))
     ;; Renaming is atomic: of several Emacsen taking over FILE at once only
-    ;; one moves it away, and only that one recreates it.
+    ;; one moves it away.  Re-read CLAIM after the rename to guard against
+    ;; another Emacs finishing its rename+recreate before our rename ran.
     (when (condition-case nil
               (progn (rename-file file claim) t)
             ((file-missing file-already-exists) nil))
-      (delete-file claim)
-      (and (tramp-rpc--create-session-file file owner)
-           (file-name-nondirectory file)))))
+      (let ((claimed (condition-case nil
+                         (with-temp-buffer
+                           (insert-file-contents claim)
+                           (buffer-string))
+                       (file-missing nil))))
+        (if (equal claimed previous)
+            (progn
+              (delete-file claim)
+              (and (tramp-rpc--create-session-file file owner)
+                   (file-name-nondirectory file)))
+          ;; Another Emacs replaced FILE with a new owner before our rename;
+          ;; restore it if nobody else recreated FILE yet.
+          (condition-case nil
+              (rename-file claim file)
+            ((file-missing file-already-exists)
+             (ignore-errors (delete-file claim))))
+          nil)))))
 
 (defun tramp-rpc--claim-session-uuid ()
   "Return a session ID for this Emacs, reusing one of an exited Emacs."
@@ -269,7 +328,7 @@ it over first."
   ;; `process-attributes' would then ask that host about a local PID.
   (let ((default-directory (expand-file-name "~/"))
         (dir (file-name-as-directory tramp-rpc-persist-session-directory))
-        (owner (format "%d %s\n" (emacs-pid) (system-name))))
+        (owner (format "%d %s\n" (emacs-pid) (tramp-rpc--local-host-id))))
     (condition-case err
         (progn
           (make-directory dir t)
@@ -305,11 +364,12 @@ it over first."
 
 (defun tramp-rpc--persist-session-id (vec binary-path)
   "Return the daemon session ID for VEC served by BINARY-PATH.
-A different server build gets a different daemon, so a redeployed binary
-never talks to a daemon speaking an older protocol.  The ID is kept short
-because it ends up in a Unix socket path."
+A different server build or protocol revision gets a different daemon, so
+a redeployed or in-place upgraded binary never talks to a daemon speaking
+an older protocol.  The ID is kept short because it ends up in a Unix
+socket path."
   (concat (tramp-rpc--persist-session-prefix vec)
-          (tramp-rpc--short-hash binary-path)))
+          (tramp-rpc--short-hash (cons binary-path tramp-rpc-protocol-revision))))
 
 (defun tramp-rpc--persist-server-args (vec binary-path)
   "Return extra server arguments for VEC's BINARY-PATH, or nil."
@@ -345,8 +405,25 @@ remote processes, so they must not run until the idle timeout."
                             (tramp-rpc--persistent-transport-p process))
                    (push conn live))))
              tramp-rpc--connections)
-    (dolist (conn live)
-      (tramp-rpc--shutdown-daemon (tramp-rpc-connection-vec conn) conn))))
+    ;; Send all shutdown requests asynchronously first, then wait up to one
+    ;; shared timeout window so N half-dead hosts do not block for 3*N seconds.
+    (when live
+      (let ((pending (length live))
+            (deadline (+ (float-time) tramp-rpc--daemon-shutdown-timeout)))
+        (dolist (conn live)
+          (condition-case err
+              (tramp-rpc--call-async
+               (tramp-rpc-connection-vec conn) "daemon.shutdown" nil
+               (lambda (_resp) (cl-decf pending))
+               conn)
+            ((error quit)
+             (cl-decf pending)
+             (tramp-rpc--debug "daemon.shutdown failed for %s: %S"
+                               (tramp-file-name-host
+                                (tramp-rpc-connection-vec conn))
+                               err))))
+        (while (and (> pending 0) (< (float-time) deadline))
+          (accept-process-output nil 0.05))))))
 
 (add-hook 'kill-emacs-hook #'tramp-rpc--shutdown-all-daemons)
 
@@ -1527,7 +1604,7 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
             (condition-case hook-error
                 (run-hook-with-args
                  'tramp-rpc-connection-established-functions vec conn)
-              ((error quit)
+              (error
                (tramp-rpc--debug "connection-established hook failed: %S"
                                  hook-error))))
 
@@ -1630,6 +1707,9 @@ Without, it runs `true' over a connection of its own."
     (append (list "ssh" "-n" "-o" "RequestTTY=no")
             tramp-rpc-ssh-args
             (tramp-rpc--ssh-identity-args user port proxyjump)
+            ;; Put user-configured SSH options before our defaults because
+            ;; OpenSSH honors the first occurrence of each option.
+            (tramp-rpc--ssh-option-args)
             (list "-o" "BatchMode=yes"
                   "-o" "ConnectTimeout=10"
                   "-o" "StrictHostKeyChecking=accept-new")
@@ -1639,7 +1719,6 @@ Without, it runs `true' over a connection of its own."
                       "-o" (format "ControlPersist=%s"
                                    tramp-rpc-controlmaster-persist))
               (list "-o" "ControlMaster=no" "-o" "ControlPath=none"))
-            (tramp-rpc--ssh-option-args)
             (if socket-path
                 (list "-N" (tramp-file-name-host vec))
               (list (tramp-file-name-host vec) "true")))))

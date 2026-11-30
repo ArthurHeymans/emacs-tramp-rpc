@@ -64,9 +64,11 @@ pub fn init(manager: Arc<WatchManager>) {
     WATCHER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Record that watcher initialization failed; client should treat caches as
-/// TTL-only without push invalidation.
+/// Clear the global WatchManager and mark watcher unavailable; client should
+/// treat caches as TTL-only without push invalidation.  Dropping any previous
+/// manager stops its debounce loop and releases its OS watcher descriptor.
 pub fn set_unavailable() {
+    *WATCH_MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     WATCHER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 

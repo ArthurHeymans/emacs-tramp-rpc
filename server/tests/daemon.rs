@@ -90,14 +90,34 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 impl Client {
     fn connect(home: &Home, sid: &str) -> Self {
-        let mut child = Command::new(BIN)
+        Self::connect_with_options(home, sid, &[], &[])
+    }
+
+    fn connect_with_options(
+        home: &Home,
+        sid: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, Option<&str>)],
+    ) -> Self {
+        let mut command = Command::new(BIN);
+        command
             .args(["--connect", sid, "--idle-timeout", "120"])
+            .args(extra_args)
             .env("HOME", home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn --connect");
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            match v {
+                Some(val) => {
+                    command.env(k, val);
+                }
+                None => {
+                    command.env_remove(k);
+                }
+            }
+        }
+        let mut child = command.spawn().expect("spawn --connect");
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("stdout");
         let (sender, frames) = channel();
@@ -753,4 +773,172 @@ fn an_acknowledged_exit_releases_the_process() {
         vec![pid],
         "nothing left to report"
     );
+}
+
+#[test]
+fn sigkill_preserves_unacked_output_and_replays_exit_on_reconnect() {
+    let home = Home::new();
+    let sid = "sigkilllog";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    let pid = start(&mut first, "echo before-kill; sleep 30");
+    wait_for("initial output", || {
+        let _ = first.closed_within(Duration::from_millis(50));
+        !outputs(&first.notifications, pid).is_empty()
+    });
+    // Do NOT ack output; SIGKILL and immediately disconnect.
+    first.call(
+        "process.kill",
+        Value::Map(vec![
+            (Value::from("pid"), Value::from(pid)),
+            (Value::from("signal"), Value::from(9)),
+            (Value::from("reason"), Value::from("test")),
+        ]),
+    );
+    first.kill();
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    let result = reattach(&mut second, &[(pid, 0)]);
+    assert!(pids(&result, "missing").is_empty());
+    let exit = second.until_exit(pid).expect("replayed sigkill exit");
+    let exit_params = field(&exit, "params").expect("exit params");
+    assert_eq!(
+        field(exit_params, "signal").and_then(Value::as_u64),
+        Some(9)
+    );
+    let bytes: Vec<u8> = outputs(&second.notifications, pid)
+        .into_iter()
+        .flat_map(|(_, s)| s)
+        .collect();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("before-kill"),
+        "expected unacked output before exit, got {text:?}"
+    );
+}
+
+#[test]
+fn daemon_updates_ssh_session_env_across_reconnects() {
+    let home = Home::new();
+    let sid = "envrefresh";
+    let read_env = |client: &mut Client| {
+        let result = client.call(
+            "process.run",
+            Value::Map(vec![
+                (Value::from("cmd"), Value::from("sh")),
+                (
+                    Value::from("args"),
+                    Value::Array(vec![
+                        Value::from("-c"),
+                        Value::from("printf '%s|%s' \"$SSH_AUTH_SOCK\" \"$DISPLAY\""),
+                    ]),
+                ),
+            ]),
+        );
+        field(&result, "stdout")
+            .and_then(Value::as_slice)
+            .expect("stdout bytes")
+            .to_vec()
+    };
+
+    // First connection has agent forwarding and DISPLAY.
+    let mut first = Client::connect_with_options(
+        &home,
+        sid,
+        &[],
+        &[
+            ("SSH_AUTH_SOCK", Some("/tmp/agent-1.sock")),
+            ("DISPLAY", Some(":10")),
+        ],
+    );
+    assert_eq!(read_env(&mut first), b"/tmp/agent-1.sock|:10");
+    first.kill();
+
+    // Second connection has a new agent socket and no DISPLAY.
+    let mut second = Client::connect_with_options(
+        &home,
+        sid,
+        &[],
+        &[
+            ("SSH_AUTH_SOCK", Some("/tmp/agent-2.sock")),
+            ("DISPLAY", None),
+        ],
+    );
+    assert_eq!(read_env(&mut second), b"/tmp/agent-2.sock|");
+}
+
+#[test]
+fn process_write_deduplicates_replayed_seq() {
+    let home = Home::new();
+    let sid = "writededupe";
+    let mut client = Client::connect(&home, sid);
+    client.call("system.info", Value::Nil);
+    let pid = start(&mut client, "cat");
+    // Send seq=1 twice (simulating an in-flight write replayed after reconnect)
+    // followed by seq=2, then close stdin.
+    let send = |client: &mut Client, seq: u64, data: &[u8]| {
+        client.call(
+            "process.write",
+            Value::Map(vec![
+                (Value::from("pid"), Value::from(pid)),
+                (Value::from("seq"), Value::from(seq)),
+                (Value::from("data"), Value::Binary(data.to_vec())),
+            ]),
+        );
+    };
+    send(&mut client, 1, b"first\n");
+    send(&mut client, 1, b"first\n");
+    send(&mut client, 2, b"second\n");
+    client.call(
+        "process.close_stdin",
+        Value::Map(vec![(Value::from("pid"), Value::from(pid))]),
+    );
+    client.until_exit(pid).expect("cat exit");
+    let bytes: Vec<u8> = outputs(&client.notifications, pid)
+        .into_iter()
+        .flat_map(|(_, s)| s)
+        .collect();
+    assert_eq!(bytes, b"first\nsecond\n");
+}
+
+#[test]
+fn idle_timeout_shortens_when_last_process_exits_while_disconnected() {
+    let home = Home::new();
+    let sid = "idleshort";
+    // Start daemon with 120s configured timeout, but 1s exit-record timeout.
+    let mut first = Client::connect_with_options(
+        &home,
+        sid,
+        &["--idle-exit-timeout", "1", "--idle-empty-timeout", "1"],
+        &[],
+    );
+    first.call("system.info", Value::Nil);
+    // Process exits shortly after client disconnects.
+    start(&mut first, "sleep 0.3");
+    let daemon_pid = home.daemon_pid(sid).expect("daemon pid");
+    first.kill();
+
+    // Daemon should recompute its idle deadline once the process finishes and
+    // exit well before the 120s configured timeout.
+    wait_for("daemon exits on shortened idle timeout", || unsafe {
+        libc::kill(daemon_pid, 0) != 0
+    });
+}
+
+#[test]
+fn reconnect_immediately_after_shutdown_starts_fresh_daemon() {
+    let home = Home::new();
+    let sid = "shutdownrace";
+    let mut first = Client::connect(&home, sid);
+    first.call("system.info", Value::Nil);
+    start(&mut first, "sleep 30");
+    let old_pid = home.daemon_pid(sid).expect("old daemon pid");
+    first.call("daemon.shutdown", Value::Nil);
+    first.kill();
+
+    let mut second = Client::connect(&home, sid);
+    second.call("system.info", Value::Nil);
+    let new_pid = home.daemon_pid(sid).expect("new daemon pid");
+    assert_ne!(old_pid, new_pid);
 }
