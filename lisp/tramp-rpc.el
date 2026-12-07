@@ -2868,7 +2868,7 @@ REPLACE non-nil replaces the accessible buffer contents."
               (orig-modified (buffer-modified-p))
               (orig-tick (buffer-chars-modified-tick))
               (orig-modtime (visited-file-modtime))
-              result local-copy stat writable native-started complete-visit)
+              result local-copy stat writable symlink native-started complete-visit)
           (unwind-protect
               (unwind-protect
                   (condition-case err
@@ -2890,10 +2890,10 @@ REPLACE non-nil replaces the accessible buffer contents."
                              (meta (cdr read-res)))
                         (when (and visit (listp meta))
                           (setq stat (alist-get 'stat meta)
-                                writable (alist-get 'writable meta))
+                                writable (alist-get 'writable meta)
+                                symlink (eq (alist-get 'is_symlink meta) t))
                           (tramp-rpc--seed-file-meta
-                           v localname stat writable
-                           (eq (alist-get 'is_symlink meta) t)))
+                           v localname stat writable symlink))
                         (setq local-copy (tramp-compat-make-temp-file filename))
                         (let ((jka-compr-inhibit t)
                               (coding-system-for-write 'binary))
@@ -2932,7 +2932,15 @@ REPLACE non-nil replaces the accessible buffer contents."
                         (not (if (memq writable '(t :msgpack-false))
                                  (eq writable t)
                                (file-writable-p filename))))
-                  (if stat
+                  ;; The inline `stat' is an fstat of the opened file: for a
+                  ;; symlink, the target.  `tramp-handle-verify-visited-file-modtime'
+                  ;; later compares the recorded time with `file-attributes' of
+                  ;; `buffer-file-name', which is lstat: the link's own mtime.
+                  ;; Recording the target's time here made every edit of a
+                  ;; visited symlink a supersession.  For a symlink, record
+                  ;; what `file-attributes' will report; the one extra stat
+                  ;; is paid only for symlinks.
+                  (if (and stat (not symlink))
                       (set-visited-file-modtime
                        (tramp-rpc--decode-timestamp
                         (alist-get 'mtime stat)

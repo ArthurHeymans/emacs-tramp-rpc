@@ -905,6 +905,45 @@ This tests Issue #13: Chinese characters decode incorrectly."
         (insert-file-contents tmp))
       (should (equal (buffer-string) "test content")))))
 
+(ert-deftest tramp-rpc-test05-visit-symlink-modtime-verifies ()
+  "A buffer visiting a symlink passes `verify-visited-file-modtime'.
+The inline stat of a read is an fstat of the opened file, the target.
+`tramp-handle-verify-visited-file-modtime' compares the recorded time
+with `file-attributes' of `buffer-file-name', which is lstat: the
+link's own mtime.  Recording the target's time made every edit of a
+visited symlink a supersession when the two differed."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-file target "target content"
+    (let ((link (tramp-rpc-test--make-temp-name)))
+      (unwind-protect
+          (progn
+            (condition-case nil
+                (make-symbolic-link target link)
+              (file-error (ert-skip "Symlinks not supported")))
+            ;; The link must be older or newer than its target by more
+            ;; than TRAMP's 2 s tolerance, as in the field: a link made
+            ;; long after the target, or a target rewritten after the
+            ;; link.  Push the target forward instead of sleeping.
+            (set-file-times target (time-add (current-time) 60))
+            (let ((link-mtime (file-attribute-modification-time
+                               (file-attributes link)))
+                  (target-mtime (file-attribute-modification-time
+                                 (file-attributes target))))
+              (should (> (abs (float-time (time-subtract target-mtime link-mtime))) 2))
+              (with-temp-buffer
+                (insert-file-contents link 'visit)
+                (should (equal buffer-file-name link))
+                (should (time-equal-p (visited-file-modtime) link-mtime))
+                (should (verify-visited-file-modtime))
+                ;; a modtime recorded from the target would fail here
+                (set-visited-file-modtime target-mtime)
+                (should-not (verify-visited-file-modtime))
+                ;; leave the buffer clean so kill asks nothing
+                (set-visited-file-modtime link-mtime)
+                (set-buffer-modified-p nil))))
+        (ignore-errors (delete-file link))))))
+
 (ert-deftest tramp-rpc-test05-insert-file-contents-partial ()
   "Test partial `insert-file-contents' for TRAMP RPC files."
   (skip-unless (tramp-rpc-test-enabled))
