@@ -819,6 +819,61 @@ instead of `tramp-handle-file-modes' which probes `file-attributes' and
                 (mode (alist-get 'mode stat)))
       (logand mode #o7777))))
 
+(defun tramp-rpc--stat-modtime (stat)
+  "Return the modification time in the `file.stat' result STAT."
+  (tramp-rpc--decode-timestamp
+   (alist-get 'mtime stat) (alist-get 'mtime_nsec stat)))
+
+(defun tramp-rpc--visited-file-stat (filename)
+  "Return a fresh follow stat of FILENAME, or nil when it does not exist.
+`insert-file-contents' and `write-region' record the visited modtime
+from an fstat of the opened file: for a symlink, the target.
+`file-attributes' is lstat and reports the link itself, so the generic
+TRAMP modtime handlers compare times of two different files when
+FILENAME is a symlink.  Follow symlinks here, as the C primitives
+`set-visited-file-modtime' and `verify-visited-file-modtime' do."
+  (with-parsed-tramp-file-name
+      (tramp-rpc--expand-preserving-hops filename) nil
+    (let ((remote-file-name-inhibit-cache t))
+      (tramp-rpc--call-file-stat v localname nil))))
+
+(defun tramp-rpc-handle-set-visited-file-modtime (&optional time-list)
+  "Like `set-visited-file-modtime' for TRAMP-RPC files.
+Without TIME-LIST, record the modtime of the file that `buffer-file-name'
+resolves to, following symlinks."
+  (unless (buffer-file-name)
+    (error "Can't set-visited-file-modtime: buffer `%s' not visiting a file"
+           (buffer-name)))
+  (unless time-list
+    (setq time-list
+          (if-let* ((stat (tramp-rpc--visited-file-stat (buffer-file-name))))
+              (tramp-rpc--stat-modtime stat)
+            tramp-time-doesnt-exist)))
+  (tramp-run-real-handler #'set-visited-file-modtime (list time-list)))
+
+(defun tramp-rpc-handle-verify-visited-file-modtime (&optional buf)
+  "Like `verify-visited-file-modtime' for TRAMP-RPC files.
+Compare the recorded modtime with a fresh follow stat of
+`buffer-file-name', so a rewritten symlink target is detected.
+`verify-visited-file-modtime' calls this only when BUF visits a file
+and `visited-file-modtime' is not 0."
+  (with-current-buffer (or buf (current-buffer))
+    (let ((filename (buffer-file-name)))
+      (if (or (not filename)
+              (eq (visited-file-modtime) 0)
+              ;; Do not open a connection only to verify.
+              (not (file-remote-p filename nil 'connected)))
+          t
+        (let ((stat (tramp-rpc--visited-file-stat filename))
+              (recorded (visited-file-modtime)))
+          (if stat
+              ;; Same tolerance as `tramp-handle-verify-visited-file-modtime'.
+              (< (abs (tramp-time-diff (tramp-rpc--stat-modtime stat) recorded))
+                 2)
+            ;; The file does not exist: the buffer agrees only when it
+            ;; recorded that.
+            (time-equal-p recorded tramp-time-doesnt-exist)))))))
+
 (defun tramp-rpc--batch-follow-stats (vec local1 local2 &optional first-required)
   "Fetch follow-stat results for LOCAL1 and LOCAL2 on VEC in at most 1 RTT.
 Returns (STAT1 . STAT2), consulting and updating `tramp-rpc--file-stat-cache'.
@@ -2868,7 +2923,7 @@ REPLACE non-nil replaces the accessible buffer contents."
               (orig-modified (buffer-modified-p))
               (orig-tick (buffer-chars-modified-tick))
               (orig-modtime (visited-file-modtime))
-              result local-copy stat writable symlink native-started complete-visit)
+              result local-copy stat writable native-started complete-visit)
           (unwind-protect
               (unwind-protect
                   (condition-case err
@@ -2890,10 +2945,10 @@ REPLACE non-nil replaces the accessible buffer contents."
                              (meta (cdr read-res)))
                         (when (and visit (listp meta))
                           (setq stat (alist-get 'stat meta)
-                                writable (alist-get 'writable meta)
-                                symlink (eq (alist-get 'is_symlink meta) t))
+                                writable (alist-get 'writable meta))
                           (tramp-rpc--seed-file-meta
-                           v localname stat writable symlink))
+                           v localname stat writable
+                           (eq (alist-get 'is_symlink meta) t)))
                         (setq local-copy (tramp-compat-make-temp-file filename))
                         (let ((jka-compr-inhibit t)
                               (coding-system-for-write 'binary))
@@ -2932,15 +2987,10 @@ REPLACE non-nil replaces the accessible buffer contents."
                         (not (if (memq writable '(t :msgpack-false))
                                  (eq writable t)
                                (file-writable-p filename))))
-                  ;; The inline `stat' is an fstat of the opened file: for a
-                  ;; symlink, the target.  `tramp-handle-verify-visited-file-modtime'
-                  ;; later compares the recorded time with `file-attributes' of
-                  ;; `buffer-file-name', which is lstat: the link's own mtime.
-                  ;; Recording the target's time here made every edit of a
-                  ;; visited symlink a supersession.  For a symlink, record
-                  ;; what `file-attributes' will report; the one extra stat
-                  ;; is paid only for symlinks.
-                  (if (and stat (not symlink))
+                  ;; `stat' is an fstat of the opened file: for a symlink, the
+                  ;; target.  `tramp-rpc-handle-verify-visited-file-modtime'
+                  ;; follows symlinks to match.
+                  (if stat
                       (set-visited-file-modtime
                        (tramp-rpc--decode-timestamp
                         (alist-get 'mtime stat)
@@ -3233,14 +3283,16 @@ expanding a relative remote localname against the remote home directory."
     (substitute-in-file-name . tramp-handle-substitute-in-file-name)
 
     ;; =========================================================================
-    ;; Generic TRAMP handlers for local Emacs state (locking, modtime, temp files)
+    ;; Generic TRAMP handlers for local Emacs state (locking, temp files)
     ;; =========================================================================
     (file-locked-p . tramp-handle-file-locked-p)
     (lock-file . tramp-handle-lock-file)
     (unlock-file . tramp-handle-unlock-file)
     (make-lock-file-name . tramp-handle-make-lock-file-name)
-    (set-visited-file-modtime . tramp-handle-set-visited-file-modtime)
-    (verify-visited-file-modtime . tramp-handle-verify-visited-file-modtime)
+    ;; Follow symlinks, as the read and write paths record the visited
+    ;; modtime from an fstat; the generic handlers use lstat.
+    (set-visited-file-modtime . tramp-rpc-handle-set-visited-file-modtime)
+    (verify-visited-file-modtime . tramp-rpc-handle-verify-visited-file-modtime)
     (make-auto-save-file-name . tramp-handle-make-auto-save-file-name)
     (make-nearby-temp-file . tramp-handle-make-nearby-temp-file)
     (temporary-file-directory . tramp-handle-temporary-file-directory)
