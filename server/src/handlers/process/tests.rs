@@ -1265,9 +1265,12 @@ async fn failed_pty_teardown_keeps_pty_usable_and_retryable() {
             let processes = registry().lock();
             let managed = processes.get(&pid).expect("terminal PTY entry");
             let pty = managed.as_pty().expect("PTY backend");
-            assert!(!managed.terminating, "a failed teardown can be retried");
+            assert!(!managed.in_teardown(), "a failed teardown can be retried");
             assert!(!pty.io.is_closed(), "the undelivered signal reopens I/O");
-            assert!(managed.output_push.is_some(), "output keeps being pushed");
+            assert!(
+                matches!(managed.delivery, Delivery::Pushing(_)),
+                "output keeps being pushed"
+            );
         }
         close_pty(Value::Map(vec![(
             Value::String("pid".into()),
@@ -1444,18 +1447,10 @@ async fn pty_removal_reports_exit_notification_ownership() {
             .expect("start PTY");
     let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
 
-    assert!(
-        terminate_pty_process(pid, libc::SIGKILL, false, true)
-            .await
-            .unwrap()
-    );
+    assert!(terminate_pty_process(pid, Termination::Kill).await.unwrap());
     // A push task may already have removed and reported this process by the
     // time kill_pty finishes stopping it.  Removal must not claim a second exit.
-    assert!(
-        !terminate_pty_process(pid, libc::SIGKILL, false, true)
-            .await
-            .unwrap()
-    );
+    assert!(!terminate_pty_process(pid, Termination::Kill).await.unwrap());
     assert_eq!(
         close_pty(crate::msgpack_map! { "pid" => pid })
             .await
@@ -1588,7 +1583,7 @@ async fn pty_foreground_signals_interrupt_jobs_without_retiring_shell() {
         .unwrap();
         let output = pty_output_until(pid, b"after").await;
         let shell_usable = registry().lock().get(&pid).is_some_and(|managed| {
-            !managed.terminating && !managed.as_pty().is_some_and(|pty| pty.io.is_closed())
+            !managed.in_teardown() && !managed.as_pty().is_some_and(|pty| pty.io.is_closed())
         });
         close_pty(crate::msgpack_map! { "pid" => pid })
             .await
@@ -2420,8 +2415,7 @@ async fn pty_read_close_race_does_not_leak_duplicated_fds() {
                 lifecycle: lifecycle.clone(),
                 exit_status: None,
                 shared_exit_status: Arc::new(StdMutex::new(None)),
-                output_push: None,
-                terminating: false,
+                delivery: Delivery::Idle,
                 backend: ProcessBackend::Pty(PtyBackend {
                     async_fd: shared_fd,
                     io: Arc::new(PtyIoState {
@@ -2814,8 +2808,8 @@ async fn pipe_terminating_flag_rolls_back_on_signal_failure() {
             .get(&pid)
             .expect("pipe entry retained after EPERM");
         assert!(
-            !managed.terminating,
-            "failed SIGKILL must roll back terminating flag"
+            !managed.in_teardown(),
+            "failed SIGKILL must hand the process back"
         );
     }
 
@@ -2838,13 +2832,13 @@ async fn pipe_terminate_sigkill_is_idempotent() {
 
     // Only the call that terminated the process owns its exit notification.
     assert!(
-        terminate_pipe_process(pid, libc::SIGKILL, false)
+        terminate_pipe_process(pid, Termination::Kill)
             .await
             .expect("first SIGKILL")
     );
     assert!(!registry().lock().contains_key(&pid));
     assert!(
-        !terminate_pipe_process(pid, libc::SIGKILL, false)
+        !terminate_pipe_process(pid, Termination::Kill)
             .await
             .expect("second SIGKILL must be idempotent")
     );

@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::pipe::{read_output_into, terminate_pipe_process};
 use super::pty::{read_pty_into, terminate_pty_process, wait_for_pty_readable};
-use super::{ProcessBackend, registry};
+use super::{Delivery, ProcessBackend, Termination, registry};
 
 const PUSH_READ_MAX_BYTES: usize = 65_536;
 const PUSH_READ_TIMEOUT_MS: u64 = 200;
@@ -99,7 +99,7 @@ fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHa
                     .lock()
                     .get(&pid)
                     .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pipe_process(pid, libc::SIGKILL, false).await;
+                let _ = terminate_pipe_process(pid, Termination::Kill).await;
                 registry().lock().remove(&pid);
                 let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
                 send_exit_notification(pid, status).await;
@@ -158,7 +158,7 @@ fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHan
                     .lock()
                     .get(&pid)
                     .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pty_process(pid, libc::SIGKILL, true, true).await;
+                let _ = terminate_pty_process(pid, Termination::Close).await;
                 registry().lock().remove(&pid);
                 let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
                 send_exit_notification(pid, status).await;
@@ -223,18 +223,17 @@ fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHan
     })
 }
 
-pub(super) fn new_pipe_push(pid: u32) -> OutputPush {
-    let stop = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(Notify::new());
-    let task = spawn_pipe_push(pid, Arc::clone(&stop), Arc::clone(&wake));
-    OutputPush { stop, wake, task }
-}
-
-pub(super) fn new_pty_push(pid: u32) -> OutputPush {
-    let stop = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(Notify::new());
-    let task = spawn_pty_push(pid, Arc::clone(&stop), Arc::clone(&wake));
-    OutputPush { stop, wake, task }
+impl ProcessBackend {
+    /// Start a task pushing the output and exit of this process, known as PID.
+    pub(super) fn push_output(&self, pid: u32) -> OutputPush {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+        let task = match self {
+            Self::Pipe(_) => spawn_pipe_push(pid, Arc::clone(&stop), Arc::clone(&wake)),
+            Self::Pty(_) => spawn_pty_push(pid, Arc::clone(&stop), Arc::clone(&wake)),
+        };
+        OutputPush { stop, wake, task }
+    }
 }
 
 /// Start pushing output and exit notifications for the newly started PID.
@@ -247,14 +246,9 @@ pub async fn start_output_push(pid: u32) {
     let Some(managed) = processes.get_mut(&pid) else {
         return;
     };
-    if managed.terminating || managed.output_push.is_some() {
-        return;
+    if matches!(managed.delivery, Delivery::Idle) {
+        managed.delivery = Delivery::Pushing(managed.backend.push_output(pid));
     }
-    let push = match managed.backend {
-        ProcessBackend::Pipe(_) => new_pipe_push(pid),
-        ProcessBackend::Pty(_) => new_pty_push(pid),
-    };
-    managed.output_push = Some(push);
 }
 
 #[cfg(test)]

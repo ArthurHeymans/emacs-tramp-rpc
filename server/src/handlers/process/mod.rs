@@ -10,6 +10,7 @@
 mod pipe;
 mod pty;
 mod push;
+mod termination;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -42,6 +44,7 @@ use tokio::sync::Mutex;
 use pipe::terminate_pipe_process;
 use pty::{PtyIoState, terminate_pty_process};
 use push::{OutputPush, stop_output_push};
+use termination::Termination;
 
 /// Upper bound for one test-only `read`/`read_pty` request.
 #[cfg(test)]
@@ -75,9 +78,71 @@ struct ManagedProcess {
     // Retain an observed terminal status for a read that captured streams/fd
     // before explicit SIGKILL removed its registry entry.
     shared_exit_status: Arc<StdMutex<Option<ExitStatus>>>,
-    output_push: Option<OutputPush>,
-    terminating: bool,
+    delivery: Delivery,
     backend: ProcessBackend,
+}
+
+/// Who relays a managed process's output and reports its exit to the client.
+enum Delivery {
+    /// Nobody: the response announcing the process is still being written,
+    /// or a failed teardown handed back a process that was not being pushed.
+    Idle,
+    /// A push task forwards the output and reports the exit.
+    Pushing(OutputPush),
+    /// A kill, close or connection teardown, which reports the exit itself.
+    /// It admits no further kill or close and no new push; a connection
+    /// teardown joins one that is under way.
+    TearingDown,
+}
+
+/// A kill's or close's claim on a managed process's delivery, while the
+/// output push it displaced still runs.
+#[must_use]
+struct TeardownClaim {
+    teardown: Teardown,
+    push: Option<OutputPush>,
+}
+
+impl TeardownClaim {
+    /// Stop the displaced output push.  It owns the read loop, so it must
+    /// neither race the removal of the entry nor consume the final output:
+    /// only then may the process be signalled.
+    async fn stop_push(self) -> Teardown {
+        if let Some(push) = self.push {
+            stop_output_push(push).await;
+        }
+        self.teardown
+    }
+}
+
+/// A kill's or close's ownership of a managed process's delivery.
+struct Teardown {
+    pid: u32,
+    was_pushing: bool,
+    observed_exit: Arc<StdMutex<Option<ExitStatus>>>,
+}
+
+impl Teardown {
+    /// The status to report for the killed process: the one a reader or the
+    /// reap observed, else death by SIGKILL.
+    fn exit_status(&self) -> ExitStatus {
+        self.observed_exit
+            .lock()
+            .expect("shared exit status lock")
+            .unwrap_or_else(|| ExitStatus::from_raw(libc::SIGKILL))
+    }
+
+    /// Hand delivery back after the teardown failed: the process may live
+    /// on, so a later kill or close can retry and its output is pushed again.
+    fn abandon(self) {
+        if let Some(managed) = registry().lock().get_mut(&self.pid) {
+            managed.delivery = if self.was_pushing {
+                Delivery::Pushing(managed.backend.push_output(self.pid))
+            } else {
+                Delivery::Idle
+            };
+        }
+    }
 }
 
 impl ManagedProcess {
@@ -116,6 +181,32 @@ impl ManagedProcess {
 
     pub(super) fn is_pty(&self) -> bool {
         matches!(self.backend, ProcessBackend::Pty(_))
+    }
+
+    /// Whether a kill, close or connection teardown owns this process.
+    fn in_teardown(&self) -> bool {
+        matches!(self.delivery, Delivery::TearingDown)
+    }
+
+    /// Give delivery to a teardown and return the output push it displaces.
+    fn begin_teardown(&mut self) -> Option<OutputPush> {
+        match std::mem::replace(&mut self.delivery, Delivery::TearingDown) {
+            Delivery::Pushing(push) => Some(push),
+            Delivery::Idle | Delivery::TearingDown => None,
+        }
+    }
+
+    /// Give delivery of the process registered as PID to a kill or close.
+    fn claim_teardown(&mut self, pid: u32) -> TeardownClaim {
+        let push = self.begin_teardown();
+        TeardownClaim {
+            teardown: Teardown {
+                pid,
+                was_pushing: push.is_some(),
+                observed_exit: Arc::clone(&self.shared_exit_status),
+            },
+            push,
+        }
     }
 }
 
@@ -475,10 +566,7 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
         let mut processes = registry().lock();
         processes
             .values_mut()
-            .filter_map(|managed| {
-                managed.terminating = true;
-                managed.output_push.take()
-            })
+            .filter_map(ManagedProcess::begin_teardown)
             .collect()
     };
     futures::future::join_all(pushes.into_iter().map(stop_output_push)).await;
@@ -499,13 +587,10 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
 
     let pipe_reaps = pipe_pids
         .into_iter()
-        .map(|pid| async move { (pid, terminate_pipe_process(pid, libc::SIGTERM, true).await) });
-    let pty_reaps = pty_pids.into_iter().map(|pid| async move {
-        (
-            pid,
-            terminate_pty_process(pid, libc::SIGTERM, true, true).await,
-        )
-    });
+        .map(|pid| async move { (pid, terminate_pipe_process(pid, Termination::Cleanup).await) });
+    let pty_reaps = pty_pids
+        .into_iter()
+        .map(|pid| async move { (pid, terminate_pty_process(pid, Termination::Cleanup).await) });
     let (pipe_results, pty_results) = tokio::join!(
         futures::future::join_all(pipe_reaps),
         futures::future::join_all(pty_reaps)

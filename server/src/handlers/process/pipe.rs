@@ -15,7 +15,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,11 +27,12 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use super::super::HandlerResult;
 #[cfg(test)]
 use super::MAX_PROCESS_READ_BYTES;
-use super::push::{new_pipe_push, send_exit_notification, stop_output_push};
+use super::push::send_exit_notification;
 use super::{
-    MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard, SignalCode,
-    configure_process_group, is_benign_stdin_error, registry, require_process_group_signal,
-    signal_process, signal_process_group, wait_for_process_group_exit,
+    Delivery, MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard,
+    SignalCode, Termination, configure_process_group, is_benign_stdin_error, registry,
+    require_process_group_signal, signal_process, signal_process_group,
+    wait_for_process_group_exit,
 };
 #[cfg(target_vendor = "apple")]
 use super::{set_fd_cloexec, set_fd_nonblocking};
@@ -528,8 +528,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
         lifecycle: Arc::new(Mutex::new(())),
         exit_status: None,
         shared_exit_status: Arc::new(StdMutex::new(None)),
-        output_push: None,
-        terminating: false,
+        delivery: Delivery::Idle,
         backend: ProcessBackend::Pipe(PipeBackend {
             stdin: Arc::new(Mutex::new(child.stdin.take())),
             stdout: Arc::new(Mutex::new(child.stdout.take())),
@@ -959,13 +958,14 @@ pub(super) async fn retire_pipe_process(pid: u32) {
 }
 
 /// Return whether this call found and handled the registry entry.
-/// For explicit `SIGKILL`, a missing entry is an idempotent natural-exit race
+/// For a teardown, a missing entry is an idempotent natural-exit race
 /// and returns `Ok(false)` (mirroring `terminate_pty_process`).
 pub(super) async fn terminate_pipe_process(
     pid: u32,
-    signal: i32,
-    escalate: bool,
+    termination: Termination,
 ) -> Result<bool, RpcError> {
+    let signal = termination.signal();
+    let escalate = termination.escalates();
     let Some((os_pid, lifecycle, shared_exit_status)) = ({
         let processes = registry().lock();
         processes.get(&pid).filter(|m| m.is_pipe()).map(|managed| {
@@ -976,7 +976,7 @@ pub(super) async fn terminate_pipe_process(
             )
         })
     }) else {
-        return if signal == libc::SIGKILL || escalate {
+        return if termination.is_teardown() {
             Ok(false)
         } else {
             Err(RpcError::process_error(format!("Process not found: {pid}")))
@@ -1072,59 +1072,44 @@ pub async fn kill(params: Value) -> HandlerResult {
     }
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let signal = params.signal.resolve()?;
-    let marked_terminating = signal == libc::SIGKILL;
-    // The output push owns the read loop.  Stop it before destructive
-    // SIGKILL so it cannot race registry removal or consume final output.
-    let (push, shared_exit_status) = {
+    let termination = Termination::forward(params.signal.resolve()?);
+    // Only SIGKILL takes the process over.  A surviving signal leaves the
+    // output push in charge, so its failure has nothing to hand back.
+    let claim = {
         let mut processes = registry().lock();
         let managed = processes
             .get_mut(&params.pid)
             .filter(|m| m.is_pipe())
             .ok_or_else(|| RpcError::process_error(format!("Process not found: {}", params.pid)))?;
-        if managed.terminating {
+        if managed.in_teardown() {
             return Err(RpcError::process_error(format!(
                 "Process is already terminating: {}",
                 params.pid
             )));
         }
-        if marked_terminating {
-            managed.terminating = true;
-            (
-                managed.output_push.take(),
-                Some(Arc::clone(&managed.shared_exit_status)),
-            )
-        } else {
-            (None, None)
-        }
+        termination
+            .is_teardown()
+            .then(|| managed.claim_teardown(params.pid))
     };
-    let pushing = push.is_some();
-    if let Some(push) = push {
-        stop_output_push(push).await;
-    }
-    let handled = match terminate_pipe_process(params.pid, signal, false).await {
-        Ok(handled) => handled,
+    let teardown = match claim {
+        Some(claim) => Some(claim.stop_push().await),
+        None => None,
+    };
+    match terminate_pipe_process(params.pid, termination).await {
+        // SIGKILL removed the entry, so no push task can report this exit.
+        // Only the caller that still owned the registry entry reports it.
+        Ok(true) => {
+            if let Some(teardown) = teardown {
+                send_exit_notification(params.pid, Some(teardown.exit_status())).await;
+            }
+        }
+        Ok(false) => {}
         Err(error) => {
-            // Only roll back `terminating` if THIS call set it; a failed
-            // non-SIGKILL signal must never clobber a concurrent SIGKILL or
-            // connection teardown.
-            if marked_terminating && let Some(managed) = registry().lock().get_mut(&params.pid) {
-                managed.terminating = false;
-                if pushing && managed.output_push.is_none() {
-                    managed.output_push = Some(new_pipe_push(params.pid));
-                }
+            if let Some(teardown) = teardown {
+                teardown.abandon();
             }
             return Err(error);
         }
-    };
-    // SIGKILL removed the entry, so no push task can report this exit.  Only
-    // the caller that still owned the registry entry reports SIGKILL.
-    if marked_terminating && handled {
-        let status = shared_exit_status
-            .as_ref()
-            .and_then(|status| *status.lock().expect("shared pipe exit status lock"))
-            .unwrap_or_else(|| ExitStatus::from_raw(signal));
-        send_exit_notification(params.pid, Some(status)).await;
     }
     Ok(Value::Boolean(true))
 }
