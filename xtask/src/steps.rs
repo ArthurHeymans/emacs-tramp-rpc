@@ -2,7 +2,7 @@
 
 //! The verification steps and the tiers that group them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
@@ -51,6 +51,10 @@ pub enum Target {
     Access,
     /// Access with real POSIX ACLs in a user namespace (Linux)
     Acl,
+    /// Real Magit over SSH in disposable repositories
+    Magit,
+    /// Real Majutsu over SSH in disposable workspaces (needs jj on the host)
+    Majutsu,
 }
 
 const FAST: &[Target] = &[
@@ -169,6 +173,16 @@ impl Target {
             Self::Upstream => upstream(context),
             Self::Access => access(context, AccessChecks::Native),
             Self::Acl => access(context, AccessChecks::PosixAcl),
+            Self::Magit => frontend(context, "magit", magit_source(context)?, None),
+            Self::Majutsu => frontend(
+                context,
+                "majutsu",
+                context
+                    .config
+                    .path("MAJUTSU_SOURCE")
+                    .map(|source| (MAJUTSU, source)),
+                magit_source(context)?,
+            ),
         }
     }
 }
@@ -321,7 +335,7 @@ fn upstream(context: &Context) -> Result<()> {
     );
     // Test the checkout's TRAMP, not an installed package's autoloads over it.
     let emacs = context.emacs.with_source(
-        "tramp",
+        &["tramp"],
         tramp_library_directory(&source, "TRAMP_TEST_SOURCE")?,
     );
     let host = TestHost::open(context, &[])?;
@@ -345,6 +359,95 @@ fn upstream(context: &Context) -> Result<()> {
                    '(and (not (tag :unstable)) \
                          (not \"^tramp-test[0-9]+-asynchronous-requests$\")) t)",
             ),
+    )
+}
+
+/// The name the uploaded server has on the test host.
+const SERVER: &str = "tramp-rpc-server";
+
+/// The test host with this checkout's server uploaded for the run.
+fn test_host(context: &Context) -> Result<TestHost> {
+    let server = context.server()?;
+    let host = TestHost::open(context, &[])?;
+    host.upload(&[&server])?;
+    Ok(host)
+}
+
+/// A source directory and the installed packages it stands in for.
+type Selected = (&'static [&'static str], PathBuf);
+
+const MAGIT: &[&str] = &["magit", "magit-section"];
+const MAJUTSU: &[&str] = &["majutsu"];
+
+/// The `lisp/` directory of a MAGIT_SOURCE checkout, if one is selected.
+fn magit_source(context: &Context) -> Result<Option<Selected>> {
+    let Some(source) = context.config.path("MAGIT_SOURCE") else {
+        return Ok(None);
+    };
+    let lisp = source.join("lisp");
+    ensure!(
+        lisp.join("magit.el").is_file(),
+        "MAGIT_SOURCE does not contain lisp/magit.el: {}",
+        source.display()
+    );
+    Ok(Some((MAGIT, lisp)))
+}
+
+/// Run the suite for the Emacs front end NAME over SSH.  These suites run
+/// only where the front end is set up, so a skipped test is a failure too.
+///
+/// The front end and what it builds on come from installed packages.
+/// Selecting OWN, the front end's source, instead takes every dependency
+/// from source directories: BASE, the ones the usual variables name, and
+/// those listed in `<NAME>_DEPENDENCY_DIRS`.
+fn frontend(
+    context: &Context,
+    name: &str,
+    own: Option<Selected>,
+    base: Option<Selected>,
+) -> Result<()> {
+    let upper = name.to_uppercase();
+    let installed = match own {
+        Some(_) => Installed::Ignore,
+        None => Installed::Activate,
+    };
+    let emacs = own
+        .into_iter()
+        .chain(base)
+        .fold(context.emacs.clone(), |emacs, (packages, directory)| {
+            emacs.with_source(packages, directory)
+        });
+    let dependencies = context
+        .config
+        .get(&format!("{upper}_DEPENDENCY_DIRS"))
+        .unwrap_or_default();
+
+    let host = test_host(context)?;
+    let mut batch = emacs.batch(installed);
+    for directory in dependencies.split(':').filter(|dir| !dir.is_empty()) {
+        batch = batch.directory(directory);
+    }
+    context.run(
+        batch
+            .env("TRAMP_RPC_TEST_HOST", host.host())
+            .env(
+                "TRAMP_RPC_TEST_SERVER",
+                format!("{}/{SERVER}", host.remote()),
+            )
+            .eval("(setq load-prefer-newer t)")
+            .eval(host.uploaded_form(SERVER))
+            .load(format!("test/tramp-rpc-{name}-tests.el"))
+            .eval(format!(
+                "(let* ((selector (or (getenv \"TRAMP_RPC_{upper}_TEST_SELECTOR\") \
+                                      \"^tramp-rpc-{name}-test-\")) \
+                        (tests (ert-select-tests selector t))) \
+                   (unless tests (error \"ERT selector %S selected zero tests\" selector)) \
+                   (let ((stats (ert-run-tests-batch selector))) \
+                     (kill-emacs \
+                      (if (and (zerop (ert-stats-completed-unexpected stats)) \
+                               (zerop (ert-stats-skipped stats))) \
+                          0 1))))"
+            )),
     )
 }
 

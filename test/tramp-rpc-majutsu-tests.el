@@ -3,8 +3,8 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Add Majutsu and its dependencies to load-path.  Live tests additionally
-;; require TRAMP_RPC_TEST_SERVER (a disposable remote binary) and SSH access
+;; Run with `cargo xtask verify majutsu', which sets up what the live tests
+;; require: TRAMP_RPC_TEST_SERVER (a disposable remote binary) and SSH access
 ;; to TRAMP_RPC_TEST_HOST (default localhost).
 
 ;;; Code:

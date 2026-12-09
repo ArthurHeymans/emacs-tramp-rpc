@@ -1,7 +1,7 @@
 ;;; tramp-rpc-magit-tests.el --- Real Magit over SSH/RPC tests -*- lexical-binding: t; -*-
 
-;; Run with test/run-magit-tests.sh.  All repositories and server binaries must
-;; be disposable; the suite never uses an existing remote repository.
+;; Run with `cargo xtask verify magit'.  All repositories and server binaries
+;; must be disposable; the suite never uses an existing remote repository.
 
 (require 'ert)
 (require 'cl-lib)

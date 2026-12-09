@@ -22,10 +22,10 @@ pub enum Installed {
     Ignore,
 }
 
-/// A dependency selected as a source directory instead of an installed package.
+/// A source directory selected instead of the installed packages it provides.
 #[derive(Clone)]
 struct Source {
-    package: &'static str,
+    packages: &'static [&'static str],
     directory: PathBuf,
 }
 
@@ -41,7 +41,7 @@ impl Emacs {
         let mut sources = Vec::new();
         if let Some(source) = config.path("TRAMP_SOURCE") {
             sources.push(Source {
-                package: "tramp",
+                packages: &["tramp"],
                 directory: tramp_library_directory(&source, "TRAMP_SOURCE")?,
             });
         }
@@ -53,7 +53,7 @@ impl Emacs {
                 );
             }
             sources.push(Source {
-                package: "msgpack",
+                packages: &["msgpack"],
                 directory: source,
             });
         }
@@ -64,18 +64,25 @@ impl Emacs {
         })
     }
 
-    /// Use DIRECTORY for PACKAGE instead of an installed copy.
-    pub fn with_source(&self, package: &'static str, directory: PathBuf) -> Self {
+    /// Use DIRECTORY for PACKAGES instead of their installed copies.
+    pub fn with_source(&self, packages: &'static [&'static str], directory: PathBuf) -> Self {
         let mut emacs = self.clone();
-        emacs.sources.retain(|source| source.package != package);
-        emacs.sources.push(Source { package, directory });
+        emacs.sources.retain(|source| source.packages != packages);
+        emacs.sources.push(Source {
+            packages,
+            directory,
+        });
         emacs
     }
 
     /// The dependencies every suite needs: installed packages are only
     /// consulted for whichever of TRAMP and msgpack has no source directory.
     pub fn core(&self) -> Installed {
-        let selected = |package| self.sources.iter().any(|source| source.package == package);
+        let selected = |package| {
+            self.sources
+                .iter()
+                .any(|source| source.packages.contains(&package))
+        };
         if selected("tramp") && selected("msgpack") {
             Installed::Ignore
         } else {
@@ -98,7 +105,8 @@ impl Emacs {
         let selected = self
             .sources
             .iter()
-            .map(|source| source.package)
+            .flat_map(|source| source.packages)
+            .copied()
             .chain(["tramp-rpc"])
             .collect::<Vec<_>>();
         match installed {
@@ -258,7 +266,7 @@ mod tests {
         let config = Config::load(&root);
         let emacs = Emacs::new(&root, &config)
             .unwrap()
-            .with_source("tramp", checkout);
+            .with_source(&["tramp"], checkout);
 
         for installed in [Installed::Activate, Installed::LoadPathOnly] {
             let mut command = Command::from(

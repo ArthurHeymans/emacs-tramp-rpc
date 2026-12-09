@@ -140,6 +140,16 @@
               epkgs.tramp-rpc.packageRequires ++ [ epkgs.package-lint ] ++ epkgs.package-lint.packageRequires
             );
           };
+          # Magit for the real-Magit suite only: the other jobs must keep
+          # compiling and testing the integration without Magit installed.
+          ci-magit-dependencies =
+            let
+              withRequires = packages: lib.concatMap (p: [ p ] ++ withRequires (p.packageRequires or [ ])) packages;
+            in
+            pkgs.symlinkJoin {
+              name = "tramp-rpc-ci-magit-dependencies";
+              paths = lib.unique (withRequires [ epkgs.magit ]);
+            };
         }
       );
 

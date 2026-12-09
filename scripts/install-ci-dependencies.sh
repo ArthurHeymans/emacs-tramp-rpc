@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Install pinned dependency sources for the Emacs version selected by CI.
+# Arguments name further flake packages to install, such as
+# ci-magit-dependencies.
 set -euo pipefail
 
-dependencies="$(nix build --no-link --print-out-paths .#ci-elisp-dependencies)"
 elpa="$HOME/.emacs.d/elpa"
 mkdir -p "$elpa"
-cp -RL "$dependencies/share/emacs/site-lisp/elpa/." "$elpa/"
-chmod -R u+w "$elpa"
+for package in ci-elisp-dependencies "$@"; do
+  dependencies="$(nix build --no-link --print-out-paths ".#$package")"
+  cp -RL "$dependencies/share/emacs/site-lisp/elpa/." "$elpa/"
+  chmod -R u+w "$elpa"
+done
 # Nix may compile with a different Emacs.  Let the matrix's Emacs load source.
 find "$elpa" -type f \( -name '*.elc' -o -name '*.eln' \) -delete
 
