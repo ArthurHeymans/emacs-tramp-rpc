@@ -125,7 +125,7 @@ PROCESS is the process being handled."
          (vec (tramp-rpc-remote-process-vec remote))
          (pid (tramp-rpc-remote-process-pid remote))
          (data (tramp-rpc--encode-process-input proc string)))
-    (if (tramp-rpc-remote-process-pty remote)
+    (if (tramp-rpc--remote-process-pty-p remote)
         (progn
           (tramp-rpc--debug "%s PTY pid=%s len=%d" operation pid (length string))
           (tramp-rpc--call vec "process.write_pty"
@@ -141,7 +141,7 @@ PROCESS is the process being handled."
   "Return PROCESS's RPC-managed process, or nil when native delivery is needed."
   (when-let* ((proc (tramp-rpc--resolve-process process))
               (remote (tramp-rpc--remote-process proc)))
-    (and (not (tramp-rpc-remote-process-direct-ssh remote))
+    (and (not (tramp-rpc--remote-process-direct-ssh-p remote))
          (tramp-rpc-remote-process-pid remote)
          (tramp-rpc-remote-process-vec remote)
          proc)))
@@ -177,7 +177,7 @@ PROCESS is the process being handled."
           ;; sends EOF, which is fine: stdin was already closed on exit.
           (unless (or (tramp-rpc-remote-process-exited remote)
                       (not (process-live-p proc)))
-            (if (tramp-rpc-remote-process-pty remote)
+            (if (tramp-rpc--remote-process-pty-p remote)
                 ;; PTY processes: send Ctrl-D (EOF character) via the PTY.
                 (tramp-rpc--call vec "process.write_pty"
                                  `((pid . ,pid)
@@ -223,7 +223,7 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
                 (tramp-rpc--call vec "process.signal"
                                  `((pid . ,pid) (signal . ,sigcode))))
                ;; Use PTY kill for PTY processes, regular kill for pipes.
-               ((tramp-rpc-remote-process-pty remote-state)
+               ((tramp-rpc--remote-process-pty-p remote-state)
                 (tramp-rpc--call vec "process.kill_pty"
                                  (append `((pid . ,pid) (signal . ,sigcode))
                                          (when current-group
@@ -249,11 +249,11 @@ CURRENT-GROUP selects the foreground job for RPC PTYs, as in
 `interrupt-process'.  Return nil for other processes."
   (when-let* ((proc (tramp-rpc--resolve-process process))
               (remote (tramp-rpc--remote-process proc))
-              ((or (tramp-rpc-remote-process-direct-ssh remote)
+              ((or (tramp-rpc--remote-process-direct-ssh-p remote)
                    (tramp-rpc-remote-process-pid remote))))
     (unless (process-live-p proc)
       (error "Process %s is not active" (process-name proc)))
-    (if (tramp-rpc-remote-process-direct-ssh remote)
+    (if (tramp-rpc--remote-process-direct-ssh-p remote)
         (process-send-string proc (string ?\C-c))
       (unless (eq 0 (tramp-rpc-handle-signal-process proc 2 nil current-group))
         (signal 'remote-file-error '("Failed to interrupt remote process"))))

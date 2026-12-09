@@ -149,7 +149,7 @@ Value is a cons cell (CHECKED . RESULT).")
       (let ((key (pop fields))
             (value (pop fields)))
         (pcase key
-          (:pty (setf (tramp-rpc-remote-process-pty remote) value))
+          (:kind (setf (tramp-rpc-remote-process-kind remote) value))
           (:user-sentinel
            (setf (tramp-rpc-remote-process-user-sentinel remote) value))
           (:stderr-process
@@ -2180,7 +2180,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (set-process-filter process
                               (lambda (_process string)
                                 (setq output (concat output string))))
-          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
+          (puthash process (tramp-rpc-test--remote-state process :kind 'pty :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process (substring bytes 0 1))
           (tramp-rpc--queue-pty-delivery process (concat (substring bytes 1) "\n"))
           (tramp-rpc-test--wait-for
@@ -2206,7 +2206,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (tramp-rpc-test--remote-state process :user-sentinel
                        (lambda (_process event)
                          (push event sentinel-events)))
-          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
+          (puthash process (tramp-rpc-test--remote-state process :kind 'pty :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process "final output\n" 0 t)
           (while (process-live-p process)
             (accept-process-output process 0.1 nil t))
