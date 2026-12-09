@@ -19,3 +19,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.arm-unknown-linux-musleabihf]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# `cargo xtask verify` runs the checks CI runs; see doc/DEVELOPMENT.org.
+[alias]
+xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --"

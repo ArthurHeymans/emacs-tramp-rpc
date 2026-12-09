@@ -286,16 +286,22 @@
         // {
           # Emacs plus the pinned Elisp dependencies (TRAMP, msgpack,
           # package-lint) used by CI, without installing anything into
-          # ~/.emacs.d.  `nix develop .#elisp -c ./test/run-tests.sh --mock'
+          # ~/.emacs.d.  `nix develop .#elisp -c cargo xtask verify fast'
           elisp =
             let
               deps = self.packages.${system}.ci-elisp-dependencies;
             in
             pkgs.mkShell {
-              packages = [ pkgs.emacs ];
+              packages = [
+                pkgs.emacs
+                pkgs.cargo
+                pkgs.rustc
+                pkgs.clippy
+                pkgs.rustfmt
+              ];
               shellHook = ''
                 elpa=${deps}/share/emacs/site-lisp/elpa
-                # Picked up by test/run-tests.sh.
+                # Picked up by `cargo xtask verify'.
                 export TRAMP_SOURCE="$(echo "$elpa"/tramp-[0-9]*)"
                 export MSGPACK_SOURCE="$(echo "$elpa"/msgpack-[0-9]*)"
                 # Plain `emacs -Q --batch' (byte-compile, ERT) sees the

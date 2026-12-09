@@ -21,11 +21,7 @@
 ;; the same length-prefixed MessagePack-RPC framing as production connections.
 ;;
 ;; Run:
-;;   emacs -Q --batch -l test/tramp-rpc-stress-tests.el \
-;;     -f ert-run-tests-batch-and-exit
-;;
-;; Or via the test runner:
-;;   ./test/run-tests.sh --stress
+;;   cargo xtask verify stress
 
 ;;; Code:
 
