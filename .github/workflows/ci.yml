@@ -132,6 +132,21 @@ jobs:
             exit 1
           fi
 
+  clippy:
+    name: Rust Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   elisp:
     name: Emacs Lisp (${{ matrix.emacs_label }})
     runs-on: ubuntu-latest
@@ -648,6 +663,7 @@ jobs:
         rust-macos,
         rust-extra,
         format,
+        clippy,
         elisp,
         test-autoload,
         test-mock,
@@ -666,6 +682,7 @@ jobs:
           echo "Rust macOS: ${{ needs.rust-macos.result }}"
           echo "Rust Extra: ${{ needs.rust-extra.result }}"
           echo "Rust Format: ${{ needs.format.result }}"
+          echo "Rust Clippy: ${{ needs.clippy.result }}"
           echo "Elisp: ${{ needs.elisp.result }}"
           echo "Autoload Tests: ${{ needs.test-autoload.result }}"
           echo "Mock Tests: ${{ needs.test-mock.result }}"
@@ -678,6 +695,7 @@ jobs:
              [[ "${{ needs.rust-macos.result }}" != "success" ]] || \
              [[ "${{ needs.rust-extra.result }}" != "success" ]] || \
              [[ "${{ needs.format.result }}" != "success" ]] || \
+             [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.elisp.result }}" != "success" ]] || \
              [[ "${{ needs.test-autoload.result }}" != "success" ]] || \
              [[ "${{ needs.test-mock.result }}" != "success" ]] || \
