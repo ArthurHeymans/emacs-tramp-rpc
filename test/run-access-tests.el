@@ -4,16 +4,14 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Run with emacs -Q --batch -l test/run-access-tests.el.  TRAMP and msgpack
-;; must be on load-path (or installed packages).  TRAMP_RPC_ACCESS_TEST_SERVER
-;; must name an isolated executable copy of the server.  The Linux ACL runner
-;; also sets TRAMP_RPC_ACCESS_TEST_ACL inside a disposable user namespace.
+;; Run with `cargo xtask verify access', which puts TRAMP and msgpack on
+;; `load-path' and sets TRAMP_RPC_ACCESS_TEST_SERVER to an isolated executable
+;; copy of the server.  `cargo xtask verify acl' also sets
+;; TRAMP_RPC_ACCESS_TEST_ACL inside a disposable user namespace.
 ;; Missing prerequisites, skipped tests and an empty selection are failures.
 
 ;;; Code:
 
-(require 'package)
-(package-initialize)
 (setq load-prefer-newer t)
 (load (expand-file-name "tramp-rpc-mock-tests.el"
                         (file-name-directory (or load-file-name buffer-file-name))))

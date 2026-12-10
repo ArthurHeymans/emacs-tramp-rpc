@@ -3112,73 +3112,55 @@ registry."
           (should (equal stopped `((,descriptor stopped "/rpc:mock:/tmp/")))))
       (tramp-rpc--delete-file-notify-descriptor-process descriptor))))
 
-(ert-deftest tramp-rpc-mock-test-runner-rejects-empty-and-skipped-selectors ()
-  "The shell runner rejects unsupported Tramp, zero selections, and all skips."
-  (let* ((runner-temp-directory (make-temp-file "tramp-rpc-runner-test-" t))
-         (runner (expand-file-name "test/run-tests.sh"
-                                   tramp-rpc-mock-test--project-root))
-         (emacs (or (executable-find "emacs")
-                    (error "Cannot find Emacs executable")))
-         (wrapper (expand-file-name "emacs-wrapper" runner-temp-directory))
-         (skipped (expand-file-name "skipped.el" runner-temp-directory))
-         (empty (expand-file-name "empty.el" runner-temp-directory))
-         (unsupported (expand-file-name "unsupported" runner-temp-directory))
-         (supported (expand-file-name "supported" runner-temp-directory)))
+(ert-deftest tramp-rpc-mock-test-guarded-run-rejects-empty-and-skipped-selections ()
+  "A guarded run fails on unsupported Tramp, zero selections, and all skips."
+  (let* ((directory (make-temp-file "tramp-rpc-guard-test-" t))
+         (skipped (expand-file-name "skipped.el" directory))
+         (unsupported (expand-file-name "unsupported" directory))
+         (suite (expand-file-name "test/tramp-rpc-mock-tests.el"
+                                  tramp-rpc-mock-test--project-root))
+         (emacs (expand-file-name invocation-name invocation-directory))
+         (dependencies
+          (mapcan (lambda (library)
+                    (list "-L" (file-name-directory (locate-library library))))
+                  '("tramp" "msgpack"))))
     (unwind-protect
         (progn
-          (with-temp-file wrapper
-            (insert "#!/usr/bin/env bash\nargs=()\nfor arg in \"$@\"; do\n"
-                    "  if [[ $arg == */test/tramp-rpc-mock-tests.el ]]; then\n"
-                    "    args+=(\"$RUNNER_TEST_FILE\")\n  else\n"
-                    "    args+=(\"$arg\")\n  fi\ndone\n"
-                    "exec \"$REAL_EMACS\" \"${args[@]}\"\n"))
-          (set-file-modes wrapper #o755)
           (with-temp-file skipped
-            (insert "(require 'ert)\n"
-                    "(dotimes (n 2)\n"
-                    "  (eval `(ert-deftest ,(intern (format \"tramp-rpc-mock-test-protocol-skip-%d\" n)) () (ert-skip \"simulated\"))))\n"))
-          (with-temp-file empty (insert "(require 'ert)\n"))
+            (insert "(dotimes (n 2)\n"
+                    "  (eval `(ert-deftest ,(intern (format \"tramp-rpc-guard-skip-%d\" n)) ()\n"
+                    "           (ert-skip \"simulated\"))))\n"))
           (make-directory (expand-file-name "lisp" unsupported) t)
           (with-temp-file (expand-file-name "lisp/tramp.el" unsupported)
             (insert "(defvar tramp-version \"0\")\n(provide 'tramp)\n"))
-          ;; A fake supported Tramp keeps the guard checks independent of the
-          ;; bundled Tramp version, which is older than the minimum on Emacs 30.
-          (make-directory (expand-file-name "lisp" supported) t)
-          (with-temp-file (expand-file-name "lisp/tramp.el" supported)
-            (insert "(defvar tramp-version \"99.0\")\n(provide 'tramp)\n"))
           (cl-labels
-              ((run (test-file &optional tramp-source)
+              ((run (selector &optional tramp-source)
                  (with-temp-buffer
                    (let ((process-environment
-                          (append (list (concat "EMACS=" wrapper)
-                                        (concat "REAL_EMACS=" emacs)
-                                        (concat "RUNNER_TEST_FILE=" test-file))
-                                  (when tramp-source
-                                    (list (concat "TRAMP_SOURCE=" tramp-source)))
-                                  (cl-remove-if
-                                   (lambda (entry)
-                                     (or (string-prefix-p "EMACS=" entry)
-                                         (string-prefix-p "REAL_EMACS=" entry)
-                                         (string-prefix-p "RUNNER_TEST_FILE=" entry)
-                                         (string-prefix-p "TRAMP_SOURCE=" entry)))
-                                   process-environment))))
-                     (list (call-process runner nil t nil "--protocol")
+                          (cons (concat "TRAMP_SOURCE=" tramp-source)
+                                process-environment)))
+                     (list (apply #'call-process emacs nil t nil
+                                  `("-Q" "--batch" ,@dependencies
+                                    "-l" ,suite "-l" ,skipped "--eval"
+                                    ,(format "(tramp-rpc-mock-test--run-guarded %S)"
+                                             selector)))
                            (buffer-string))))))
-            (pcase-let ((`(,status ,output) (run skipped supported)))
+            (pcase-let ((`(,status ,output) (run "^tramp-rpc-guard-skip-")))
               (should (/= status 0))
               (should (string-match-p
                        "ERT counts: selected=2 executed=0 skipped=2" output)))
-            (pcase-let ((`(,status ,output) (run empty supported)))
+            (pcase-let ((`(,status ,output) (run "^tramp-rpc-guard-no-such-test")))
               (should (/= status 0))
               (should (string-match-p "selected zero tests" output)))
-            (pcase-let ((`(,status ,output) (run skipped unsupported)))
+            (pcase-let ((`(,status ,output)
+                         (run "^tramp-rpc-guard-skip-" unsupported)))
               (should (/= status 0))
               (should (string-match-p
                        (regexp-quote
                         (format "require Tramp >= %s"
                                 tramp-rpc-mock-test--minimum-tramp-version))
                        output)))))
-      (delete-directory runner-temp-directory t))))
+      (delete-directory directory t))))
 
 (ert-deftest tramp-rpc-mock-test-compatible-path-value-prefers-text ()
   "Paths encode as MessagePack binary preserving UTF-8 and raw non-UTF-8 bytes."

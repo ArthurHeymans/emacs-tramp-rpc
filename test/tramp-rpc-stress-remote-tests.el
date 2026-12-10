@@ -22,13 +22,7 @@
 ;;   * Notification state leaked by abrupt kill while output is flowing.
 ;;
 ;; Run:
-;;   TRAMP_RPC_TEST_HOST=pd2 ./test/run-tests.sh --stress-remote
-;;
-;; Or directly:
-;;   TRAMP_RPC_TEST_HOST=pd2 emacs -Q --batch \
-;;     -L /path/to/tramp \
-;;     -l test/tramp-rpc-stress-remote-tests.el \
-;;     -f ert-run-tests-batch-and-exit
+;;   TRAMP_RPC_TEST_HOST=pd2 cargo xtask verify stress-remote
 
 ;;; Code:
 
