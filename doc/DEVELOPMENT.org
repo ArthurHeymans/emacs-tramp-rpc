@@ -150,6 +150,17 @@ TRAMP_TEST_SOURCE=~/src/tramp cargo xtask verify upstream
 cargo xtask chaos --seeds 40
 #+end_src
 
+** Magit & Majutsu Suites
+
+Real Magit and Majutsu sessions over SSH in disposable repositories; Majutsu needs ~jj~ on the test host. Like ~chaos~, they upload ~target/release/tramp-rpc-server~. A skipped test counts as a failure.
+
+#+begin_src bash
+cargo xtask verify magit
+cargo xtask verify majutsu
+#+end_src
+
+Both use the installed front end. Setting ~MAGIT_SOURCE~ (for ~magit~) or ~MAJUTSU_SOURCE~ (for ~majutsu~) to a checkout instead takes every dependency from source directories: list the remaining ones, colon-separated, in ~MAGIT_DEPENDENCY_DIRS~ or ~MAJUTSU_DEPENDENCY_DIRS~. ~TRAMP_RPC_MAGIT_TEST_SELECTOR~ and ~TRAMP_RPC_MAJUTSU_TEST_SELECTOR~ narrow the run to an ERT regexp.
+
 ** Kernel Access & ACL Tests
 
 Compare native Emacs access predicates and ~access-file~ against a private copy of the server (Linux or macOS):
