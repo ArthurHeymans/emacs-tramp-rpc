@@ -28,13 +28,13 @@ use tokio::sync::{Mutex, Notify};
 use super::super::HandlerResult;
 #[cfg(test)]
 use super::MAX_PROCESS_READ_BYTES;
-use super::push::{new_pty_push, send_exit_notification, stop_output_push};
+use super::push::send_exit_notification;
 #[cfg(target_os = "macos")]
 use super::signal_process;
 use super::{
-    MANAGED_PTY_CHILD_WAIT, ManagedProcess, ProcessBackend, PtyBackend, SignalCode, dup_cloexec,
-    registry, require_process_group_signal, set_fd_cloexec, set_fd_nonblocking,
-    signal_process_group, wait_for_process_group_exit,
+    Delivery, MANAGED_PTY_CHILD_WAIT, ManagedProcess, ProcessBackend, PtyBackend, SignalCode,
+    Termination, dup_cloexec, registry, require_process_group_signal, set_fd_cloexec,
+    set_fd_nonblocking, signal_process_group, wait_for_process_group_exit,
 };
 
 pub(super) struct PtyIoState {
@@ -367,8 +367,7 @@ pub(crate) async fn start_pty_outcome(params: Value) -> Result<(Value, u32), Rpc
         lifecycle: Arc::new(Mutex::new(())),
         exit_status: None,
         shared_exit_status: Arc::new(StdMutex::new(None)),
-        output_push: None,
-        terminating: false,
+        delivery: Delivery::Idle,
         backend: ProcessBackend::Pty(PtyBackend {
             async_fd,
             io: Arc::new(PtyIoState {
@@ -866,10 +865,12 @@ pub(super) async fn retire_pty_process(pid: u32, os_pid: u32) {
 /// A missing entry is an idempotent removal, but does not own an exit notification.
 pub(super) async fn terminate_pty_process(
     pid: u32,
-    signal: i32,
-    escalate: bool,
-    remove: bool,
+    termination: Termination,
 ) -> Result<bool, RpcError> {
+    let signal = termination.signal();
+    let escalate = termination.escalates();
+    // A teardown removes the entry and discards its unread output.
+    let remove = termination.is_teardown();
     let Some((os_pid, lifecycle, io, shared_exit_status, async_fd)) = ({
         let processes = registry().lock();
         processes.get(&pid).and_then(|managed| {
@@ -891,14 +892,12 @@ pub(super) async fn terminate_pty_process(
             )))
         };
     };
-    // Explicit teardown and SIGKILL must wake a writer blocked on readiness
-    // immediately, before waiting for the lifecycle lock, so a reader or
-    // writer can be released while the signal is still being delivered.
-    // Other forwarded signals (notably SIGINT) are survivable for an
-    // interactive shell, so leave the PTY I/O state usable until a terminal
-    // exit has actually been confirmed.
-    let cancelled_early = remove || signal == libc::SIGKILL;
-    if cancelled_early {
+    // A teardown must wake a writer blocked on readiness immediately,
+    // before waiting for the lifecycle lock, so a reader or writer can be
+    // released while the signal is still being delivered.  Forwarded signals
+    // (notably SIGINT) are survivable for an interactive shell, so leave the
+    // PTY I/O state usable until a terminal exit has actually been confirmed.
+    if remove {
         io.cancel();
     }
     let _lifecycle_guard = lifecycle.lock().await;
@@ -906,7 +905,7 @@ pub(super) async fn terminate_pty_process(
         // A failed signal (EPERM from a surviving credential-changing
         // descendant) must leave the PTY usable; otherwise the entry stays
         // registered with every later write rejected.
-        if cancelled_early {
+        if remove {
             io.reopen();
         }
         return Err(error);
@@ -992,9 +991,9 @@ pub(super) async fn terminate_pty_process(
         // Reaping confirms terminal death, so no further PTY input can be
         // admitted.  This also wakes a writer that was waiting for readiness.
         io.cancel();
-        // Kill reaps the direct child but deliberately leaves the PTY master
-        // registered until read_pty observes terminal EOF, unless this is an
-        // explicit close.
+        // A forwarded signal reaps the direct child but deliberately leaves
+        // the PTY master registered until read_pty observes terminal EOF;
+        // a teardown removes it.
         let mut processes = registry().lock();
         if remove {
             // Publish before discarding registry ownership.  An in-flight
@@ -1081,8 +1080,10 @@ pub async fn kill_pty(params: Value) -> HandlerResult {
         // Normal output/exit delivery retains ownership and drains its bytes.
         return Ok(Value::Boolean(true));
     }
-    let marked_terminating = signal == libc::SIGKILL;
-    let (push, shared_exit_status) = {
+    let termination = Termination::forward(signal);
+    // Only SIGKILL takes the process over.  A surviving signal leaves the
+    // output push in charge, so its failure has nothing to hand back.
+    let claim = {
         let mut processes = registry().lock();
         let managed = processes
             .get_mut(&params.pid)
@@ -1090,63 +1091,42 @@ pub async fn kill_pty(params: Value) -> HandlerResult {
             .ok_or_else(|| {
                 RpcError::process_error(format!("PTY process not found: {}", params.pid))
             })?;
-        if managed.terminating {
+        if managed.in_teardown() {
             return Err(RpcError::process_error(format!(
                 "PTY process is already terminating: {}",
                 params.pid
             )));
         }
-        if marked_terminating {
-            managed.terminating = true;
-            (
-                managed.output_push.take(),
-                Some(Arc::clone(&managed.shared_exit_status)),
-            )
-        } else {
-            (None, None)
-        }
+        termination
+            .is_teardown()
+            .then(|| managed.claim_teardown(params.pid))
     };
-    let pushing = push.is_some();
-    if let Some(push) = push {
-        stop_output_push(push).await;
-    }
+    let teardown = match claim {
+        Some(claim) => Some(claim.stop_push().await),
+        None => None,
+    };
     // Match local signal-process semantics: forward the requested signal
     // without turning a survivable signal such as SIGINT into SIGKILL.
     // Explicit close and connection cleanup retain escalation authority.
     // Explicit SIGKILL also opts out of output draining.
-    let handled = match terminate_pty_process(params.pid, signal, false, marked_terminating).await {
-        Ok(handled) => handled,
+    match terminate_pty_process(params.pid, termination).await {
+        // A push iteration can finish and report natural exit while being
+        // stopped.  Only the caller that still owned the registry entry
+        // reports SIGKILL.
+        Ok(true) => {
+            if let Some(teardown) = teardown {
+                send_exit_notification(params.pid, Some(teardown.exit_status())).await;
+            }
+        }
+        Ok(false) => {}
         Err(error) => {
-            // Only roll back `terminating` if THIS call set it; a failed
-            // non-SIGKILL signal must never clobber a concurrent SIGKILL,
-            // close, or connection teardown.
-            if marked_terminating {
-                allow_pty_termination_retry(params.pid, pushing);
+            if let Some(teardown) = teardown {
+                teardown.abandon();
             }
             return Err(error);
         }
-    };
-    // A push iteration can finish and report natural exit while being stopped.
-    // Only the caller that still owned the registry entry reports SIGKILL.
-    if marked_terminating && handled {
-        let status = shared_exit_status
-            .as_ref()
-            .and_then(|status| *status.lock().expect("shared PTY exit status lock"))
-            .unwrap_or_else(|| ExitStatus::from_raw(signal));
-        send_exit_notification(params.pid, Some(status)).await;
     }
     Ok(Value::Boolean(true))
-}
-
-/// Let a later kill or close retry after a failed termination, and resume
-/// pushing output when PUSHING was stopped for it: the process may live on.
-fn allow_pty_termination_retry(pid: u32, pushing: bool) {
-    if let Some(managed) = registry().lock().get_mut(&pid) {
-        managed.terminating = false;
-        if pushing && managed.output_push.is_none() {
-            managed.output_push = Some(new_pty_push(pid));
-        }
-    }
 }
 
 /// Close a PTY process and discard buffered output.  Repeating close is harmless.
@@ -1157,30 +1137,29 @@ pub async fn close_pty(params: Value) -> HandlerResult {
     }
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let push = {
+    let claim = {
         let mut processes = registry().lock();
         match processes.get_mut(&params.pid) {
             Some(managed) if !managed.is_pty() => None,
-            Some(managed) if managed.terminating => {
+            Some(managed) if managed.in_teardown() => {
                 return Err(RpcError::process_error(format!(
                     "PTY process is already terminating: {}",
                     params.pid
                 )));
             }
-            Some(managed) => {
-                managed.terminating = true;
-                managed.output_push.take()
-            }
+            Some(managed) => Some(managed.claim_teardown(params.pid)),
             None => None,
         }
     };
-    let pushing = push.is_some();
-    if let Some(push) = push {
-        stop_output_push(push).await;
-    }
+    let teardown = match claim {
+        Some(claim) => Some(claim.stop_push().await),
+        None => None,
+    };
     // Explicit close is the opt-out from kill's drain-preserving ownership.
-    if let Err(error) = terminate_pty_process(params.pid, libc::SIGKILL, true, true).await {
-        allow_pty_termination_retry(params.pid, pushing);
+    if let Err(error) = terminate_pty_process(params.pid, Termination::Close).await {
+        if let Some(teardown) = teardown {
+            teardown.abandon();
+        }
         return Err(error);
     }
     Ok(Value::Boolean(true))
