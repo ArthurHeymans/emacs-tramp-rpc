@@ -376,7 +376,7 @@
           (tramp-rpc-mock-test--remote-state relay :pid 42)
           (tramp-rpc-mock-test--remote-state relay :connection owner)
           (dolist (pty '(nil t))
-            (tramp-rpc-mock-test--remote-state relay :pty pty)
+            (tramp-rpc-mock-test--remote-state relay :kind (if pty 'pty 'pipe))
             (dolist (current-group '(nil t lambda))
               (should (tramp-rpc-handle-interrupt-process relay current-group))
               (should (equal (car captured) (if pty "process.kill_pty" "process.kill")))

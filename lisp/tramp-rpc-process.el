@@ -109,8 +109,9 @@ round trips."
   vec pid
   ;; The `tramp-rpc-connection' generation that started the process.
   connection
-  ;; Flavor flags: RPC PTY, or direct SSH PTY (PTY is then also set).
-  pty direct-ssh
+  ;; How the remote process is attached: `pipe' and `pty' are run by the
+  ;; RPC server, `direct-ssh-pty' is the terminal of a dedicated SSH session.
+  (kind 'pipe)
   ;; Public metadata reported through the process API.
   command tty-name coding remote-os
   ;; Sentinel chain: tramp-rpc's own sentinel wraps the caller's,
@@ -177,8 +178,8 @@ require the non-nil result."
 
 (defvar tramp-rpc--managed-processes (make-hash-table :test 'eq)
   "Hash table mapping live local relay processes to `tramp-rpc-remote-process'.
-Holds pipe relays, RPC PTY relays, and direct SSH PTYs uniformly; flavor is
-recorded in the struct's `pty' and `direct-ssh' slots.")
+Holds pipe relays, RPC PTY relays, and direct SSH PTYs uniformly; which one
+is recorded in the struct's `kind' slot.")
 
 (defvar tramp-rpc--pid-index (make-hash-table :test 'equal)
   "O(1) secondary index mapping (TRANSPORT . PID) to live local relay process.")
@@ -190,18 +191,26 @@ recorded in the struct's `pty' and `direct-ssh' slots.")
                           (tramp-rpc-remote-process-connection remote))))
     (cons transport pid)))
 
+(defun tramp-rpc--remote-process-pty-p (remote)
+  "Return non-nil when REMOTE has a pseudo-terminal of either kind."
+  (memq (tramp-rpc-remote-process-kind remote) '(pty direct-ssh-pty)))
+
+(defun tramp-rpc--remote-process-direct-ssh-p (remote)
+  "Return non-nil when REMOTE is the terminal of a dedicated SSH session."
+  (eq (tramp-rpc-remote-process-kind remote) 'direct-ssh-pty))
+
 (defun tramp-rpc--track-managed-process
-    (process vec pid connection pty &optional stderr-buffer stderr-process direct-ssh)
+    (process vec pid connection kind &optional stderr-buffer stderr-process)
   "Register PROCESS with PID on VEC using its starting CONNECTION.
-PTY marks PTY processes; DIRECT-SSH marks direct SSH PTYs (which have nil PID).
+KIND is `pipe', `pty' or `direct-ssh-pty'; a direct SSH PTY has a nil PID.
 STDERR-BUFFER and STDERR-PROCESS identify the optional separate stderr relay.
 Terminal status remains on PROCESS after its live index entry is removed."
+  (cl-check-type kind (member pipe pty direct-ssh-pty))
   (let ((remote (tramp-rpc--ensure-remote-process process)))
     (setf (tramp-rpc-remote-process-vec remote) vec
           (tramp-rpc-remote-process-pid remote) pid
           (tramp-rpc-remote-process-connection remote) connection
-          (tramp-rpc-remote-process-pty remote) pty
-          (tramp-rpc-remote-process-direct-ssh remote) direct-ssh
+          (tramp-rpc-remote-process-kind remote) kind
           (tramp-rpc-remote-process-stderr-buffer remote) stderr-buffer
           (tramp-rpc-remote-process-stderr-process remote) stderr-process)
     (puthash process remote tramp-rpc--managed-processes)
@@ -337,8 +346,7 @@ encoded a second time."
 (defun tramp-rpc--rpc-pty-process-p (process)
   "Return non-nil when PROCESS is an RPC PTY relay, not a direct SSH PTY."
   (when-let* ((remote (tramp-rpc--remote-process process)))
-    (and (tramp-rpc-remote-process-pty remote)
-         (not (tramp-rpc-remote-process-direct-ssh remote)))))
+    (eq (tramp-rpc-remote-process-kind remote) 'pty)))
 
 (defun tramp-rpc--encode-process-input (process data)
   "Encode DATA once with PROCESS's public encoding coding system.
@@ -767,7 +775,7 @@ relay, waits until every chunk is written."
 (defun tramp-rpc--deliver-pending-output (local-process)
   "Deliver queued output and then any exit for pipe or PTY LOCAL-PROCESS."
   (when-let* ((remote (gethash local-process tramp-rpc--managed-processes)))
-    (if (tramp-rpc-remote-process-pty remote)
+    (if (tramp-rpc--remote-process-pty-p remote)
         (tramp-rpc--deliver-pending
          local-process
          (lambda (output)
@@ -823,7 +831,7 @@ that chain has completed.
 EVENT is the process event string."
   (when-let* (((memq (process-status proc) '(exit signal)))
               (info (gethash proc tramp-rpc--managed-processes))
-              ((not (tramp-rpc-remote-process-pty info))))
+              ((not (tramp-rpc--remote-process-pty-p info))))
     (let ((vec (tramp-rpc-remote-process-vec info))
           (pid (tramp-rpc-remote-process-pid info))
           (connection (tramp-rpc--connection-transport
@@ -883,7 +891,7 @@ before the cat relay drains its pipe causes a stale FD that makes
 EXIT-CODE is the process exit status and EXIT-SIGNAL the terminating signal
 number, if any."
   (when-let* ((info (gethash local-process tramp-rpc--managed-processes))
-              ((not (tramp-rpc-remote-process-pty info))))
+              ((not (tramp-rpc--remote-process-pty-p info))))
     (tramp-rpc--cancel-process-timers local-process)
     (tramp-rpc--forget-write-queue local-process info)
     (setf (tramp-rpc-remote-process-exit-code info) (or exit-code 0)
@@ -1152,7 +1160,7 @@ Resolves program path and loads direnv environment from working directory."
                 (set-process-query-on-exit-flag local-process (not noquery))
 
                 (tramp-rpc--track-managed-process
-                 local-process v remote-pid connection nil stderr-buffer stderr-process)
+                 local-process v remote-pid connection 'pipe stderr-buffer stderr-process)
 
                 ;; Feed sudo's stdin password before exposing the relay to callers;
                 ;; subsequent writes use the same queue and stay ordered after it.
@@ -1318,7 +1326,7 @@ PROCESS-ENV is the effective child environment alist built by
     ;; A direct SSH PTY has no remote PID; its connection is only the
     ;; generation live at creation, used to scope transport cleanup.
     (tramp-rpc--track-managed-process
-     process vec nil (tramp-rpc--get-connection vec) t nil nil t)
+     process vec nil (tramp-rpc--get-connection vec) 'direct-ssh-pty)
     (let ((remote (tramp-rpc--remote-process process)))
       (setf (tramp-rpc-remote-process-user-sentinel remote) sentinel
             (tramp-rpc-remote-process-command remote) command))
@@ -1388,7 +1396,7 @@ PROCESS-ENV is the effective child environment alist built by
       (set-process-query-on-exit-flag local-process (not noquery))
 
       ;; Store process info
-      (tramp-rpc--track-managed-process local-process vec remote-pid connection t)
+      (tramp-rpc--track-managed-process local-process vec remote-pid connection 'pty)
       (let ((remote (tramp-rpc--remote-process local-process)))
         (setf (tramp-rpc-remote-process-user-sentinel remote) sentinel
               (tramp-rpc-remote-process-command remote) command
@@ -1459,7 +1467,7 @@ EXIT-CODE is the process exit status and EXIT-SIGNAL the terminating signal
 number, if any.  The server already released the remote PTY when it reported
 the exit."
   (when-let* ((remote (gethash local-process tramp-rpc--managed-processes))
-              ((tramp-rpc-remote-process-pty remote)))
+              ((tramp-rpc--remote-process-pty-p remote)))
     (tramp-rpc--cancel-process-timers local-process)
     ;; A terminal server response without a status is abnormal.  In
     ;; particular, do not translate a killed remote PTY into local success.
@@ -1479,7 +1487,7 @@ the exit."
 EVENT is the process event string."
   (when (memq (process-status process) '(exit signal))
     (when-let* ((info (gethash process tramp-rpc--managed-processes))
-                ((tramp-rpc-remote-process-pty info)))
+                ((tramp-rpc--remote-process-pty-p info)))
       (tramp-rpc--cancel-process-timers process)
       ;; A transport cleanup already requested/closed the remote PTY.
       (let ((kill-remote
@@ -1581,7 +1589,7 @@ Returns nil to tell Emacs not to call `set-process-window-size' on
 the local relay process (we handle resizing asynchronously via RPC)."
   (when (process-live-p process)
     (when-let* ((remote (tramp-rpc--remote-process process))
-                ((tramp-rpc-remote-process-pty remote))
+                ((tramp-rpc--remote-process-pty-p remote))
                 ((tramp-rpc-remote-process-vec remote))
                 ((tramp-rpc-remote-process-pid remote)))
       (let ((size (tramp-rpc--get-terminal-size (process-buffer process))))
@@ -1685,7 +1693,7 @@ callbacks that mutate the process registry."
         targets)
     (maphash
      (lambda (_local-process info)
-       (when (and (not (tramp-rpc-remote-process-direct-ssh info))
+       (when (and (not (tramp-rpc--remote-process-direct-ssh-p info))
                   (tramp-rpc-remote-process-pid info)
                   (equal (tramp-rpc--connection-key
                           (tramp-rpc-remote-process-vec info))
@@ -1695,7 +1703,7 @@ callbacks that mutate the process registry."
                        (tramp-rpc-remote-process-connection info))))
          (push (list (tramp-rpc-remote-process-vec info)
                      (tramp-rpc-remote-process-pid info)
-                     (tramp-rpc-remote-process-pty info))
+                     (tramp-rpc--remote-process-pty-p info))
                targets)))
      tramp-rpc--managed-processes)
     (dolist (target targets)
@@ -1753,7 +1761,7 @@ transport loss; explicit disconnect and global cleanup still remove them."
                           (tramp-rpc--connection-transport
                            (tramp-rpc-remote-process-connection info)))))
          (let ((preserve-direct
-                (and (tramp-rpc-remote-process-direct-ssh info)
+                (and (tramp-rpc--remote-process-direct-ssh-p info)
                      (memq reason
                            '(:transport-death :timeout :protocol-error)))))
            (unless preserve-direct
@@ -1790,7 +1798,7 @@ Cleans up managed pipe and PTY processes."
 (defun tramp-rpc--dispatch-process-notification (local-process method params)
   "Apply process notification METHOD with PARAMS to relay LOCAL-PROCESS."
   (when-let* ((info (gethash local-process tramp-rpc--managed-processes)))
-    (let ((pty (tramp-rpc-remote-process-pty info)))
+    (let ((pty (tramp-rpc--remote-process-pty-p info)))
       (pcase method
         ("process.output"
          (if pty
