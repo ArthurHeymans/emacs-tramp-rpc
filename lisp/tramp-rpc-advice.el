@@ -280,7 +280,7 @@ nil when PROCESS is not a TRAMP-RPC process."
                     (process-get rpc-process :tramp-rpc-suspended)
                     (not (and remote-state
                               (tramp-rpc-remote-process-pty remote-state)))
-                    (memq sigcode '(9 KILL SIGKILL))
+                    (member sigcode '(9 KILL SIGKILL "SIGKILL"))
                     (process-live-p rpc-process))
                (progn
                  (delete-process rpc-process)
@@ -293,6 +293,51 @@ nil when PROCESS is not a TRAMP-RPC process."
              (message "tramp-rpc: Error signaling process: %s (%s %s)"
                       err sigcode reason)
              -1)))))))
+
+(defun tramp-rpc--route-process-control
+    (orig-fun process current-group sigcode trigger)
+  "Send SIGCODE to the remote process of relay PROCESS for TRIGGER.
+Signalling the local relay would end or pause only the relay, and leave
+the daemon log unable to tell Lisp from an outside kill.  Direct SSH PTYs
+and other processes go to ORIG-FUN with PROCESS and CURRENT-GROUP."
+  (if-let* ((proc (tramp-rpc--resolve-process process))
+            (remote (tramp-rpc--remote-process proc))
+            ((not (tramp-rpc-remote-process-direct-ssh remote)))
+            ((tramp-rpc-remote-process-pid remote)))
+      (progn
+        (unless (process-live-p proc)
+          (error "Process %s is not active" (process-name proc)))
+        (unless (eq 0 (tramp-rpc--signal-remote-process
+                       proc sigcode nil current-group trigger))
+          (signal 'remote-file-error
+                  (list (format "%s failed for remote process %s"
+                                trigger (process-name proc)))))
+        proc)
+    (funcall orig-fun process current-group)))
+
+(defun tramp-rpc--kill-process-advice (orig-fun &optional process current-group)
+  "Kill RPC relay PROCESS remotely, otherwise call ORIG-FUN.
+CURRENT-GROUP is as in `kill-process'."
+  (tramp-rpc--route-process-control
+   orig-fun process current-group "SIGKILL" "kill-process"))
+
+(defun tramp-rpc--quit-process-advice (orig-fun &optional process current-group)
+  "Quit RPC relay PROCESS remotely, otherwise call ORIG-FUN.
+CURRENT-GROUP is as in `quit-process'."
+  (tramp-rpc--route-process-control
+   orig-fun process current-group "SIGQUIT" "quit-process"))
+
+(defun tramp-rpc--stop-process-advice (orig-fun &optional process current-group)
+  "Stop RPC relay PROCESS remotely, otherwise call ORIG-FUN.
+CURRENT-GROUP is as in `stop-process'."
+  (tramp-rpc--route-process-control
+   orig-fun process current-group "SIGTSTP" "stop-process"))
+
+(defun tramp-rpc--continue-process-advice (orig-fun &optional process current-group)
+  "Continue RPC relay PROCESS remotely, otherwise call ORIG-FUN.
+CURRENT-GROUP is as in `continue-process'."
+  (tramp-rpc--route-process-control
+   orig-fun process current-group "SIGCONT" "continue-process"))
 
 (defun tramp-rpc-handle-interrupt-process (&optional process current-group)
   "Interrupt TRAMP-RPC PROCESS remotely, for `interrupt-process-functions'.
@@ -1068,6 +1113,10 @@ REST holds the remaining arguments of ORIG-FUN."
     (process-send-region . tramp-rpc--process-send-region-advice)
     (process-send-eof . tramp-rpc--process-send-eof-advice)
     (delete-process . tramp-rpc--delete-process-advice)
+    (kill-process . tramp-rpc--kill-process-advice)
+    (quit-process . tramp-rpc--quit-process-advice)
+    (stop-process . tramp-rpc--stop-process-advice)
+    (continue-process . tramp-rpc--continue-process-advice)
     (process-status . tramp-rpc--process-status-advice)
     (process-exit-status . tramp-rpc--process-exit-status-advice)
     (process-command . tramp-rpc--process-command-advice)

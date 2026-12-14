@@ -1786,7 +1786,7 @@ Unknown type at load time."
                     ((symbol-function 'tramp-rpc--kill-remote-process) #'ignore))
             (tramp-rpc--write-remote-process vec 1 "pending" owner)
             (should (= (hash-table-count tramp-rpc--process-write-queues) 1))
-            (kill-process owner)
+            (tramp-rpc-mock-test--kill-relay-cat owner)
             (tramp-rpc-mock-test--wait-for
              (lambda () (not (gethash owner tramp-rpc--managed-processes)))
              "relay sentinel")
@@ -9342,10 +9342,11 @@ Becoming root needs no password here, but becoming deploy does."
           (tramp-rpc--install-own-sentinel proc #'tramp-rpc--pipe-relay-sentinel)
           (set-process-sentinel
            proc (lambda (_process event) (push event events)))
-          (kill-process proc)
+          (tramp-rpc-mock-test--kill-relay-cat proc)
           (tramp-rpc-mock-test--wait-for (lambda () events) "user sentinel")
           (should (equal kills '((4242 9))))
-          (should (equal events '("killed\n"))))
+          ;; Emacs adds the signal number on some platforms: "killed: 9".
+          (should (string-prefix-p "killed" (car events))))
       (when (processp proc)
         (ignore-errors (delete-process proc)))
       (tramp-rpc--unindex-managed-process proc))))
@@ -12812,6 +12813,63 @@ non-persistent transport are not the daemon's to keep."
                        "deleted by kill-buffer reason-relay-buffer; "
                        "callers kill-buffer < rpc-mock-close-agent\\b")
                (alist-get 'reason (cdr (assoc "process.kill" calls))))))))
+
+;; Process control primitives act on the remote process, not the local relay.
+
+(defmacro tramp-rpc-mock-test--with-signalled-relay (calls &rest body)
+  "Run BODY with `relay' tracked as remote pid 7 and RPC calls pushed to CALLS."
+  (declare (indent 1))
+  `(tramp-rpc-mock-test--with-persist ((transport "control-transport")
+                                       (relay "control-relay"))
+     (let* ((vec (tramp-dissect-file-name "/rpc:control:/tmp/"))
+            (conn (tramp-rpc-mock-test--transport transport vec nil t)))
+       (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+       (process-put relay :tramp-rpc-connection conn)
+       (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+       (cl-letf (((symbol-function 'tramp-rpc--call)
+                  (lambda (_vec method params &optional _connection)
+                    (push (cons method params) ,calls)
+                    t)))
+         ,@body))))
+
+(ert-deftest tramp-rpc-mock-test-kill-process-kills-remote-and-logs-caller ()
+  "`kill-process' on a relay kills its remote process and names the caller."
+  (let (calls)
+    (tramp-rpc-mock-test--with-signalled-relay calls
+      (cl-letf (((symbol-function 'rpc-mock-agent-kill)
+                 (lambda (process) (kill-process process))))
+        (should (eq (rpc-mock-agent-kill relay) relay)))
+      (let ((kill (cdr (assoc "process.kill" calls))))
+        (should (equal (alist-get 'pid kill) 7))
+        (should (equal (alist-get 'signal kill) "SIGKILL"))
+        (should (string-match-p
+                 "\\`kill-process; relay control-relay; callers kill-process < rpc-mock-agent-kill\\b"
+                 (alist-get 'reason kill))))
+      ;; The relay ends when the remote exit arrives, not now.
+      (should (process-live-p relay))
+      (should (eq (process-status relay) 'run)))))
+
+(ert-deftest tramp-rpc-mock-test-stop-and-continue-process-signal-remote ()
+  "`stop-process' and `continue-process' leave the relay running."
+  (let (calls)
+    (tramp-rpc-mock-test--with-signalled-relay calls
+      (stop-process relay)
+      (continue-process relay)
+      (quit-process relay)
+      (should (equal (mapcar (lambda (call) (alist-get 'signal (cdr call)))
+                             (nreverse calls))
+                     '("SIGTSTP" "SIGCONT" "SIGQUIT")))
+      (should (process-live-p relay)))))
+
+(ert-deftest tramp-rpc-mock-test-kill-process-of-local-process-is-native ()
+  "`kill-process' on a process tramp-rpc does not manage signals it locally."
+  (tramp-rpc-mock-test--with-persist ((local "control-local"))
+    (cl-letf (((symbol-function 'tramp-rpc--call)
+               (lambda (&rest _) (error "No RPC expected"))))
+      (kill-process local)
+      (tramp-rpc-mock-test--wait-for
+       (lambda () (not (process-live-p local))) "local kill" local)
+      (should (eq (process-status local) 'signal)))))
 
 (ert-deftest tramp-rpc-mock-test-persist-failed-signal-names-its-caller ()
   "A signal that fails on a suspended relay is named when the relay ends.
