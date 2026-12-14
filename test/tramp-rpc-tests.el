@@ -905,6 +905,95 @@ This tests Issue #13: Chinese characters decode incorrectly."
         (insert-file-contents tmp))
       (should (equal (buffer-string) "test content")))))
 
+(defun tramp-rpc-test--mtime (filename)
+  "Return the modification time of FILENAME from a fresh `file-attributes'."
+  (let ((remote-file-name-inhibit-cache t))
+    (file-attribute-modification-time (file-attributes filename))))
+
+(ert-deftest tramp-rpc-test05-visited-symlink-modtime ()
+  "Visited-file modtime of a symlink tracks the target, as for local files.
+`insert-file-contents' and `write-region' record the modtime from an
+fstat of the opened file, the target.  `file-attributes' is lstat and
+reports the link itself.  The generic TRAMP handlers compared the two,
+so every edit of a visited symlink was a supersession once the link and
+its target differed by more than 2 s, and so was every edit after the
+first save.  `tramp-rpc-handle-verify-visited-file-modtime' follows
+symlinks: a visit verifies, a save verifies, and a target rewritten by
+another process is detected."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-file target "target content"
+    (let ((link (tramp-rpc-test--make-temp-name))
+          ;; Keep `save-buffer' on the in-place `write-region' path, with
+          ;; no backup or lock files beside the link and no edit of the
+          ;; content on save.
+          (make-backup-files nil)
+          (create-lockfiles nil)
+          (file-precious-flag nil)
+          (require-final-newline nil)
+          buffer)
+      (unwind-protect
+          (progn
+            (condition-case nil
+                (make-symbolic-link target link)
+              (file-error (ert-skip "Symlinks not supported")))
+            ;; The link and its target must differ by more than the 2 s
+            ;; tolerance of the verifier, as in the field: a link made
+            ;; long after the target, or a target rewritten after the
+            ;; link.  Push the target forward instead of sleeping.
+            (set-file-times target (time-add (current-time) 60))
+            (should (> (abs (float-time (time-subtract
+                                         (tramp-rpc-test--mtime target)
+                                         (tramp-rpc-test--mtime link))))
+                       2))
+            (setq buffer (find-file-noselect link))
+            (with-current-buffer buffer
+              (ert-info ("visit records the target's modtime and verifies")
+                ;; `find-file-noselect' abbreviates the name; the buffer
+                ;; must still visit the link, not its target.
+                (should (equal (expand-file-name buffer-file-name) link))
+                (should (file-symlink-p buffer-file-name))
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("set-visited-file-modtime without a time follows the link")
+                (set-visited-file-modtime (tramp-rpc-test--mtime link))
+                (should-not (verify-visited-file-modtime))
+                (set-visited-file-modtime)
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("save records the post-write modtime and verifies")
+                ;; `basic-save-buffer' refuses a buffer that fails to verify.
+                (goto-char (point-max))
+                (insert " edited")
+                (save-buffer)
+                (should-not (buffer-modified-p))
+                (should (equal (with-temp-buffer
+                                 (insert-file-contents target)
+                                 (buffer-string))
+                               "target content edited"))
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("a target rewritten after the visit is detected")
+                (let ((link-mtime (tramp-rpc-test--mtime link)))
+                  (write-region "rewritten elsewhere" nil target)
+                  ;; The rewrite happens within the 2 s tolerance of the
+                  ;; verifier.  Push the target forward, as a rewrite more
+                  ;; than 2 s after the save would.
+                  (set-file-times target (time-add (current-time) 120))
+                  (should-not (verify-visited-file-modtime))
+                  ;; The link itself did not change: an lstat verifier
+                  ;; has nothing to detect the rewrite with.
+                  (should (time-equal-p (tramp-rpc-test--mtime link)
+                                        link-mtime))))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (ignore-errors (delete-file link))))))
+
 (ert-deftest tramp-rpc-test05-insert-file-contents-partial ()
   "Test partial `insert-file-contents' for TRAMP RPC files."
   (skip-unless (tramp-rpc-test-enabled))
