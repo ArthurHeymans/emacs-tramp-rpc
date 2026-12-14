@@ -144,11 +144,16 @@ backgrounds the master).  INODE is the inode number of the socket file at the
 time it was created, used to distinguish this socket instance from a
 replacement created at the same path by another Emacs process.")
 
-(defcustom tramp-rpc-controlmaster-persist 600
-  "How long (in seconds) to keep ControlMaster connections alive.
-Set to 0 to close immediately when last connection exits.
-Set to \"yes\" to keep alive indefinitely."
-  :type '(choice (integer :tag "Seconds")
+(defcustom tramp-rpc-controlmaster-persist "no"
+  "How long to keep ControlMaster connections alive via SSH `ControlPersist'.
+The default \"no\" keeps the dedicated ControlMaster running in the foreground
+as an Emacs child process for the lifetime of the session, matching upstream
+TRAMP.  Forking a persistent background master (an integer number of seconds
+or \"yes\") causes OpenSSH's session-leader process to exit its local PTY,
+which sends SIGHUP to any `ProxyJump'/`ProxyCommand' child and terminates the
+master; only use a background persist value on direct, non-proxied hosts."
+  :type '(choice (const :tag "Foreground (recommended)" "no")
+                 (integer :tag "Seconds")
                  (const :tag "Indefinitely" "yes"))
   :group 'tramp-rpc)
 
@@ -992,12 +997,19 @@ Returns non-nil on success."
                     :controlmaster 'master
                     :extra-args '("-N")))
          process)
+    ;; Drop any lingering foreground ControlMaster process we previously owned
+    ;; for this socket path before starting a replacement.
+    (let* ((stale-entry (gethash socket-path tramp-rpc--owned-controlmasters))
+           (stale-proc (and (consp stale-entry) (car stale-entry))))
+      (when stale-entry
+        (when (and (processp stale-proc) (process-live-p stale-proc))
+          (delete-process stale-proc))
+        (remhash socket-path tramp-rpc--owned-controlmasters)))
     ;; If the socket file exists but `tramp-rpc--controlmaster-active-p' did
     ;; not accept it, it is stale.  OpenSSH exits immediately when asked to
     ;; create a ControlMaster on top of a stale ControlPath, which later shows
     ;; up as a generic "Tramp failed to connect" during unrelated file ops.
     (when (file-exists-p socket-path)
-      (remhash socket-path tramp-rpc--owned-controlmasters)
       (delete-file socket-path))
     (with-current-buffer buffer
       (erase-buffer))
