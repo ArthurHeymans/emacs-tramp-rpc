@@ -7672,6 +7672,7 @@ options can not reintroduce one (see #213)."
           (should (< (seq-position ssh-args "RequestTTY=no")
                      (seq-position ssh-args "RequestTTY=yes")))
           (should (member "ControlMaster=yes" ssh-args))
+          (should (member "ControlPersist=no" ssh-args))
           (should (member "-N" ssh-args))
           (should (eq (car (gethash owned-socket
                                    tramp-rpc--owned-controlmasters))
@@ -7686,6 +7687,46 @@ options can not reintroduce one (see #213)."
         (kill-buffer process-buffer))
       (when (buffer-live-p (get-buffer " *tramp-rpc-establish-argv-mock*"))
         (kill-buffer " *tramp-rpc-establish-argv-mock*"))
+      (ignore-errors (delete-directory controlmaster-dir t)))))
+
+(ert-deftest tramp-rpc-mock-test-establish-controlmaster-replaces-lingering-process ()
+  "Re-establishing terminates any lingering owned foreground master process."
+  (let* ((controlmaster-dir (make-temp-file "tramp-rpc-controlmaster" t))
+         (tramp-rpc--owned-controlmasters (make-hash-table :test 'equal))
+         (vec (tramp-dissect-file-name "/rpc:mock:/"))
+         (tramp-rpc-controlmaster-path
+          (expand-file-name "%C" controlmaster-dir))
+         (owned-socket (tramp-rpc--controlmaster-socket-path vec))
+         (stale-buf (generate-new-buffer " *tramp-rpc-stale-master*"))
+         (stale-proc (make-process :name "tramp-rpc-stale-master"
+                                   :buffer stale-buf
+                                   :command '("sleep" "60")
+                                   :noquery t))
+         new-proc process-buffer)
+    (unwind-protect
+        (progn
+          (puthash owned-socket (cons stale-proc 12345)
+                   tramp-rpc--owned-controlmasters)
+          (cl-letf (((symbol-function 'start-process)
+                     (lambda (name buffer _prog &rest _args)
+                       (setq process-buffer buffer
+                             new-proc (make-process
+                                       :name name
+                                       :buffer " *tramp-rpc-new-master*"
+                                       :command '("sleep" "60")
+                                       :noquery t))))
+                    ((symbol-function 'tramp-process-actions) #'ignore))
+            (should (tramp-rpc--establish-controlmaster vec)))
+          (should-not (process-live-p stale-proc))
+          (should (process-live-p new-proc))
+          (should (eq (car (gethash owned-socket tramp-rpc--owned-controlmasters))
+                      new-proc)))
+      (when (process-live-p stale-proc) (delete-process stale-proc))
+      (when (and new-proc (process-live-p new-proc)) (delete-process new-proc))
+      (when (buffer-live-p stale-buf) (kill-buffer stale-buf))
+      (when (buffer-live-p process-buffer) (kill-buffer process-buffer))
+      (when (buffer-live-p (get-buffer " *tramp-rpc-new-master*"))
+        (kill-buffer " *tramp-rpc-new-master*"))
       (ignore-errors (delete-directory controlmaster-dir t)))))
 
 (ert-deftest tramp-rpc-mock-test-controlmaster-cleanup-uses-exact-owned-socket ()
