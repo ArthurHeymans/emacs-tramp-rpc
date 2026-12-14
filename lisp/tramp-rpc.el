@@ -839,8 +839,8 @@ FILENAME is a symlink.  Follow symlinks here, as the C primitives
 
 (defun tramp-rpc-handle-set-visited-file-modtime (&optional time-list)
   "Like `set-visited-file-modtime' for TRAMP-RPC files.
-Without TIME-LIST, record the modtime of the file that `buffer-file-name'
-resolves to, following symlinks."
+Without TIME-LIST, record the modtime of the file that variable
+`buffer-file-name' resolves to, following symlinks."
   (unless (buffer-file-name)
     (error "Can't set-visited-file-modtime: buffer `%s' not visiting a file"
            (buffer-name)))
@@ -853,7 +853,7 @@ resolves to, following symlinks."
 
 (defun tramp-rpc-handle-verify-visited-file-modtime (&optional buf)
   "Like `verify-visited-file-modtime' for TRAMP-RPC files.
-Compare the recorded modtime with a fresh follow stat of
+Compare the recorded modtime with a fresh follow stat of variable
 `buffer-file-name', so a rewritten symlink target is detected.
 `verify-visited-file-modtime' calls this only when BUF visits a file
 and `visited-file-modtime' is not 0."
