@@ -46,6 +46,7 @@
 (declare-function tramp-rpc--forget-managed-process "tramp-rpc-process" (process))
 (declare-function tramp-rpc--persist-resume "tramp-rpc-process" (process))
 (declare-function tramp-rpc--signal-reason "tramp-rpc-process" (trigger &optional process))
+(declare-function tramp-rpc--note-relay-deletion "tramp-rpc-process" (process how))
 
 ;; Variables from tramp-rpc-process.el
 (defvar tramp-rpc--bypass-next-relay-call)
@@ -166,6 +167,18 @@ PROCESS is the process being handled."
        proc (buffer-substring-no-properties start end) "SEND-REGION")
     (funcall orig-fun process start end)))
 
+(defun tramp-rpc--delete-process-advice (orig-fun &rest args)
+  "Record who deletes an RPC relay, then call ORIG-FUN with ARGS."
+  (tramp-rpc--note-relay-deletion
+   (tramp-rpc--resolve-process (car args)) "delete-process")
+  (apply orig-fun args))
+
+(defun tramp-rpc--note-relay-buffer-kill ()
+  "Record that killing the current buffer ends its RPC relay."
+  (tramp-rpc--note-relay-deletion
+   (get-buffer-process (current-buffer))
+   (format "kill-buffer %s" (buffer-name))))
+
 (defun tramp-rpc--process-send-eof-advice (orig-fun &optional process)
   "Close the remote stdin of RPC-managed PROCESS, otherwise call ORIG-FUN."
   (if (and tramp-rpc--bypass-next-relay-call
@@ -199,6 +212,15 @@ PROCESS is the process object or remote PID being handled.
 SIGCODE identifies the signal to send.  REMOTE identifies the host when
 PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
 `lambda' skips the signal when the terminal's leader owns the foreground."
+  (tramp-rpc--signal-remote-process
+   process sigcode remote current-group "signal-process"))
+
+(defun tramp-rpc--signal-remote-process
+    (process sigcode remote current-group trigger)
+  "Send SIGCODE to the remote side of PROCESS, logged as sent by TRIGGER.
+PROCESS, REMOTE and CURRENT-GROUP are as in
+`tramp-rpc-handle-signal-process'.  Return 0 on success, -1 on failure and
+nil when PROCESS is not a TRAMP-RPC process."
   (when (stringp process)
     (setq process
           (or (get-process process)
@@ -218,7 +240,8 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
             vec (tramp-dissect-file-name remote))))
     (when (and pid vec)
       (let ((connection (and remote-state
-                             (tramp-rpc-remote-process-connection remote-state))))
+                             (tramp-rpc-remote-process-connection remote-state)))
+            (reason (tramp-rpc--signal-reason trigger rpc-process)))
         (condition-case err
             (progn
               (when rpc-process
@@ -226,7 +249,7 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
                 (setq connection
                       (and remote-state
                            (tramp-rpc-remote-process-connection remote-state))))
-              (let ((reason (tramp-rpc--signal-reason "signal-process" rpc-process)))
+              (progn
                 (cond
                  ;; A numeric PID names an arbitrary remote OS process, not an
                  ;; entry in the RPC server's managed-process registry.
@@ -262,7 +285,13 @@ PROCESS is a PID.  CURRENT-GROUP selects an RPC PTY's foreground job;
                (progn
                  (delete-process rpc-process)
                  0)
-             (message "tramp-rpc: Error signaling process: %s" err)
+             ;; Whoever deletes the relay next is often a cleanup timer of the
+             ;; code that sent this signal; keep that code for the relay's log.
+             (when (processp rpc-process)
+               (process-put rpc-process :tramp-rpc-failed-signal
+                            (format "%s failed: %s" sigcode reason)))
+             (message "tramp-rpc: Error signaling process: %s (%s %s)"
+                      err sigcode reason)
              -1)))))))
 
 (defun tramp-rpc-handle-interrupt-process (&optional process current-group)
@@ -1038,6 +1067,7 @@ REST holds the remaining arguments of ORIG-FUN."
     (process-send-string . tramp-rpc--process-send-string-advice)
     (process-send-region . tramp-rpc--process-send-region-advice)
     (process-send-eof . tramp-rpc--process-send-eof-advice)
+    (delete-process . tramp-rpc--delete-process-advice)
     (process-status . tramp-rpc--process-status-advice)
     (process-exit-status . tramp-rpc--process-exit-status-advice)
     (process-command . tramp-rpc--process-command-advice)
@@ -1095,6 +1125,7 @@ is defined.")
   ;; This must be before `tramp-signal-process'.  Since tramp.el is
   ;; required, this is guaranteed.
   (add-hook 'signal-process-functions #'tramp-rpc-handle-signal-process)
+  (add-hook 'kill-buffer-hook #'tramp-rpc--note-relay-buffer-kill)
   ;; Likewise before `tramp-interrupt-process'.
   (add-hook 'interrupt-process-functions #'tramp-rpc-handle-interrupt-process))
 
@@ -1131,6 +1162,7 @@ is defined.")
     (advice-remove function advice))
   (clrhash tramp-rpc--tracked-native-routes)
   (remove-hook 'signal-process-functions #'tramp-rpc-handle-signal-process)
+  (remove-hook 'kill-buffer-hook #'tramp-rpc--note-relay-buffer-kill)
   (remove-hook 'interrupt-process-functions #'tramp-rpc-handle-interrupt-process)
   (tramp-rpc--remove-external-operation
    'python-shell--tramp-with-environment 'tramp-rpc)

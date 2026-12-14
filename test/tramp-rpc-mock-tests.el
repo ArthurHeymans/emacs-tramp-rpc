@@ -12636,6 +12636,7 @@ non-persistent transport are not the daemon's to keep."
         (should (equal (alist-get 'signal (cdr kill)) 9))
         (should (string-match-p
                  (concat "\\`relay ended in Emacs; relay reason-relay; "
+                         "deleted by delete-process; "
                          "callers delete-process < rpc-mock-agent-shutdown\\b.*"
                          "; command kill-buffer\\'")
                  (alist-get 'reason (cdr kill))))))))
@@ -12711,7 +12712,8 @@ non-persistent transport are not the daemon's to keep."
       (let ((discarded (gethash (tramp-rpc--connection-key vec)
                                 tramp-rpc--persist-discarded))
             (reason-re (concat "relay ended in Emacs while disconnected; "
-                               "relay persist-relay; callers delete-process "
+                               "relay persist-relay; deleted by delete-process; "
+                               "callers delete-process "
                                "< rpc-mock-agent-shutdown\\b.*; command kill-buffer")))
         (should (= (length discarded) 1))
         (should (= (caar discarded) 7))
@@ -12722,6 +12724,134 @@ non-persistent transport are not the daemon's to keep."
                                      "is unreachable.*(" reason-re ")\\'")
                              m))
                           messages))))))
+
+;; A relay sentinel runs wherever Emacs next notices the exit: often inside an
+;; unrelated `delete-process' or wait.  Its reason must not blame that code.
+
+(defun tramp-rpc-mock-test--kill-relay-cat (relay)
+  "Kill RELAY's local cat outside Emacs and wait without reading its status."
+  (call-process "kill" nil nil nil "-9" (number-to-string (process-id relay)))
+  (let ((deadline (+ (float-time) 5)))
+    (while (and (< (float-time) deadline)
+                (process-attributes (process-id relay))))))
+
+(ert-deftest tramp-rpc-mock-test-relay-exiting-by-itself-logs-its-exit ()
+  "A relay cat that dies by itself is logged with its exit, not as deleted."
+  (tramp-rpc-mock-test--with-persist ((transport "reason-transport")
+                                      (relay "reason-relay")
+                                      (other "reason-other"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:reason:/tmp/"))
+           (conn (tramp-rpc-mock-test--transport transport vec nil t))
+           calls)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (process-put relay :tramp-rpc-connection conn)
+      (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method params &optional _connection)
+                   (push (cons method params) calls)
+                   t))
+                ((symbol-function 'rpc-mock-unrelated-cleanup)
+                 (lambda (process) (delete-process process))))
+        (tramp-rpc-mock-test--kill-relay-cat relay)
+        (let ((this-command nil))
+          (rpc-mock-unrelated-cleanup other)))
+      (let ((reason (alist-get 'reason (cdr (assoc "process.kill" calls)))))
+        (should (string-match-p
+                 (concat "\\`relay ended in Emacs; relay reason-relay; "
+                         "local relay exited by itself: killed: 9; "
+                         "noticed in callers delete-process < rpc-mock-unrelated-cleanup\\b")
+                 reason))
+        (should-not (string-match-p "deleted by" reason))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-suspended-relay-exiting-by-itself-keeps-exit ()
+  "A suspended relay that dies by itself records its exit for the daemon."
+  (tramp-rpc-mock-test--with-persist ((relay "persist-relay")
+                                      (other "persist-other"))
+    (let ((vec (tramp-dissect-file-name "/rpc:persist:/tmp/")))
+      (tramp-rpc-mock-test--track-relay relay vec 7 nil)
+      (process-put relay :tramp-rpc-suspended t)
+      (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (tramp-rpc-mock-test--kill-relay-cat relay)
+        (delete-process other))
+      (let ((discarded (gethash (tramp-rpc--connection-key vec)
+                                tramp-rpc--persist-discarded)))
+        (should (= (caar discarded) 7))
+        (should (string-match-p
+                 (concat "\\`relay ended in Emacs while disconnected; "
+                         "relay persist-relay; "
+                         "local relay exited by itself: killed: 9")
+                 (cdar discarded)))
+        (should-not (string-match-p "deleted by" (cdar discarded)))))))
+
+(ert-deftest tramp-rpc-mock-test-killing-relay-buffer-logs-the-kill ()
+  "Killing a relay's buffer names the buffer and the code that killed it."
+  (tramp-rpc-mock-test--with-persist ((transport "reason-transport")
+                                      (relay "reason-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:reason:/tmp/"))
+           (conn (tramp-rpc-mock-test--transport transport vec nil t))
+           (buffer (generate-new-buffer "reason-relay-buffer"))
+           calls)
+      (set-process-buffer relay buffer)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (process-put relay :tramp-rpc-connection conn)
+      (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method params &optional _connection)
+                   (push (cons method params) calls)
+                   t))
+                ((symbol-function 'rpc-mock-close-agent)
+                 (lambda (buf)
+                   (let ((kill-buffer-query-functions nil))
+                     (kill-buffer buf)))))
+        (rpc-mock-close-agent buffer)
+        (tramp-rpc-mock-test--wait-for
+         (lambda () (assoc "process.kill" calls)) "relay kill" relay))
+      (should (string-match-p
+               (concat "\\`relay ended in Emacs; relay reason-relay; "
+                       "deleted by kill-buffer reason-relay-buffer; "
+                       "callers kill-buffer < rpc-mock-close-agent\\b")
+               (alist-get 'reason (cdr (assoc "process.kill" calls))))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-failed-signal-names-its-caller ()
+  "A signal that fails on a suspended relay is named when the relay ends.
+Shutdown code signals first and deletes the relay later from a timer,
+which alone would hide what shut the process down."
+  (tramp-rpc-mock-test--with-persist ((relay "persist-relay"))
+    (let ((vec (tramp-dissect-file-name "/rpc:persist:/tmp/"))
+          (non-essential t)
+          messages)
+      (tramp-rpc-mock-test--track-relay relay vec 7 nil)
+      (process-put relay :tramp-rpc-suspended t)
+      (set-process-sentinel relay #'tramp-rpc--pipe-process-sentinel)
+      (cl-letf (((symbol-function 'tramp-rpc--persist-schedule-reconnect) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format-message format args) messages)))
+                ((symbol-function 'rpc-mock-agent-shutdown)
+                 (lambda (process) (signal-process process 'SIGTERM))))
+        (should (eq (rpc-mock-agent-shutdown relay) -1))
+        (should (process-live-p relay))
+        (should (seq-find (lambda (m)
+                            (string-match-p
+                             (concat "\\`tramp-rpc: Error signaling process: .*suspended.*"
+                                     "(SIGTERM signal-process; relay persist-relay; "
+                                     "callers signal-process < rpc-mock-agent-shutdown\\b")
+                             m))
+                          messages))
+        (let ((timer (run-at-time 0 nil (lambda () (delete-process relay)))))
+          (tramp-rpc-mock-test--wait-for
+           (lambda () (not (gethash relay tramp-rpc--managed-processes)))
+           "timer deletion" relay)
+          (cancel-timer timer)))
+      (let ((reason (cdar (gethash (tramp-rpc--connection-key vec)
+                                   tramp-rpc--persist-discarded))))
+        (should (string-match-p
+                 (concat "\\`relay ended in Emacs while disconnected; relay persist-relay; "
+                         "deleted by delete-process; callers delete-process < timer-event-handler\\b.*; "
+                         "after SIGTERM failed: signal-process; relay persist-relay; "
+                         "callers signal-process < rpc-mock-agent-shutdown\\b")
+                 reason))))))
 
 (ert-deftest tramp-rpc-mock-test-persist-reattach-sends-discard-reasons ()
   "Reattach hands recorded discard reasons to the daemon once."

@@ -635,33 +635,90 @@ PID is the remote process ID."
        (unless (equal (tramp-rpc--process-error-kind err) "not_found")
          (signal (car err) (cdr err)))))))
 
-(defconst tramp-rpc--signal-reason-callers 6
+(defconst tramp-rpc--signal-reason-callers 10
   "How many Lisp callers `tramp-rpc--signal-reason' records.")
+
+(defun tramp-rpc--signal-callers ()
+  "Describe the Lisp code running now, for the remote daemon log.
+Name the nearest callers outside TRAMP, or the TRAMP frames when there
+are none, and the current command."
+  (let (callers tramp-frames)
+    (mapbacktrace
+     (lambda (evald fun _args _flags)
+       (when (and evald (symbolp fun)
+                  (not (memq fun '(mapbacktrace funcall apply))))
+         (cond
+          ((not (string-prefix-p "tramp-" (symbol-name fun)))
+           (when (length< callers tramp-rpc--signal-reason-callers)
+             (push fun callers)))
+          ((and (null callers)
+                (length< tramp-frames tramp-rpc--signal-reason-callers))
+           (push fun tramp-frames))))))
+    (setq tramp-frames
+          (delq nil (mapcar (lambda (fun)
+                              (unless (memq fun '(tramp-rpc--signal-callers
+                                                  tramp-rpc--signal-reason
+                                                  tramp-rpc--relay-end-reason))
+                                fun))
+                            tramp-frames)))
+    (let ((frames (or callers tramp-frames)))
+      (mapconcat
+       #'identity
+       (delq nil
+             (list (and frames
+                        (format "callers %s"
+                                (mapconcat #'symbol-name (nreverse frames) " < ")))
+                   (and this-command (format "command %s" this-command))))
+       "; "))))
 
 (defun tramp-rpc--signal-reason (trigger &optional process)
   "Describe for the remote daemon log why a signal is sent.
 TRIGGER names the tramp-rpc code path and PROCESS the local relay.  The
-nearest Lisp callers outside TRAMP name what asked for it: a relay's
-sentinel runs inside the `delete-process' that ended it, so they include
-the code that deleted the relay."
-  (let (callers)
-    (mapbacktrace
-     (lambda (evald fun _args _flags)
-       (when (and evald (symbolp fun)
-                  (length< callers tramp-rpc--signal-reason-callers)
-                  (not (memq fun '(mapbacktrace funcall apply)))
-                  (not (string-prefix-p "tramp-" (symbol-name fun))))
-         (push fun callers))))
+nearest Lisp callers outside TRAMP name what asked for it."
+  (mapconcat
+   #'identity
+   (delq nil
+         (list trigger
+               (and (processp process)
+                    (format "relay %s" (process-name process)))
+               (let ((callers (tramp-rpc--signal-callers)))
+                 (and (not (string-empty-p callers)) callers))))
+   "; "))
+
+(defun tramp-rpc--note-relay-deletion (process how)
+  "Record on relay PROCESS that Lisp code is ending it through HOW.
+The sentinel runs later, often inside an unrelated `delete-process' or
+wait, so only the stack at this point names what ended the relay."
+  (when (and (processp process)
+             (process-live-p process)
+             (gethash process tramp-rpc--managed-processes)
+             (not (process-get process :tramp-rpc-deleted-by)))
+    (let ((callers (tramp-rpc--signal-callers)))
+      (process-put process :tramp-rpc-deleted-by
+                   (if (string-empty-p callers) how
+                     (concat how "; " callers))))))
+
+(defun tramp-rpc--relay-end-reason (trigger process event)
+  "Describe for the remote daemon log how relay PROCESS ended.
+TRIGGER names the tramp-rpc code path and EVENT is the sentinel event.
+A relay deleted by Lisp code names that code; a local relay that exited
+by itself names its exit and where Emacs noticed it."
+  (let ((deleted-by (process-get process :tramp-rpc-deleted-by)))
     (mapconcat
      #'identity
      (delq nil
            (list trigger
-                 (and (processp process)
-                      (format "relay %s" (process-name process)))
-                 (and callers
-                      (format "callers %s"
-                              (mapconcat #'symbol-name (nreverse callers) " < ")))
-                 (and this-command (format "command %s" this-command))))
+                 (format "relay %s" (process-name process))
+                 (if deleted-by
+                     (concat "deleted by " deleted-by)
+                   (format "local relay exited by itself: %s"
+                           (string-trim (or event ""))))
+                 (unless deleted-by
+                   (let ((callers (tramp-rpc--signal-callers)))
+                     (and (not (string-empty-p callers))
+                          (concat "noticed in " callers))))
+                 (when-let* ((failed (process-get process :tramp-rpc-failed-signal)))
+                   (concat "after " failed))))
      "; ")))
 
 (defun tramp-rpc--kill-remote-process (vec pid &optional signal connection reason)
@@ -911,11 +968,11 @@ EVENT is the process event string."
             (tramp-rpc--best-effort
               (tramp-rpc--kill-remote-process
                vec pid 9 (tramp-rpc-remote-process-connection info)
-               (tramp-rpc--signal-reason "relay ended in Emacs" proc))))
+               (tramp-rpc--relay-end-reason "relay ended in Emacs" proc event))))
            ((and (not ended)
                  (or (process-get proc :tramp-rpc-suspended)
                      (tramp-rpc--persistent-transport-p connection)))
-            (tramp-rpc--persist-record-discard proc vec pid)))))
+            (tramp-rpc--persist-record-discard proc vec pid event)))))
       (when-let* ((stderr-process (tramp-rpc-remote-process-stderr-process info)))
         (when (process-live-p stderr-process)
           (tramp-rpc--best-effort (delete-process stderr-process))))
@@ -1574,8 +1631,8 @@ EVENT is the process event string."
             (tramp-rpc--call (tramp-rpc-remote-process-vec info) "process.kill_pty"
                              `((pid . ,(tramp-rpc-remote-process-pid info))
                                (signal . 9)
-                               (reason . ,(tramp-rpc--signal-reason
-                                           "PTY relay ended in Emacs" process)))
+                               (reason . ,(tramp-rpc--relay-end-reason
+                                           "PTY relay ended in Emacs" process event)))
                              (tramp-rpc-remote-process-connection info)))))
       (tramp-rpc--call-user-sentinel-once
        process (tramp-rpc--user-sentinel process)
@@ -1909,12 +1966,13 @@ Keys are connection keys, values lists of (PID . REASON).  The next
 reattach hands them to the daemon, which logs REASON when it terminates
 the process.")
 
-(defun tramp-rpc--persist-record-discard (relay vec pid)
+(defun tramp-rpc--persist-record-discard (relay vec pid event)
   "Remember why RELAY, remote PID on VEC, ended while disconnected.
-The reason names the Lisp code that deleted RELAY; it is shown now and
-logged by the daemon when the next connection terminates the process."
-  (let ((reason (tramp-rpc--signal-reason
-                 "relay ended in Emacs while disconnected" relay)))
+EVENT is the relay's sentinel event.  The reason names the Lisp code that
+deleted RELAY, or how it exited by itself; it is shown now and logged by
+the daemon when the next connection terminates the process."
+  (let ((reason (tramp-rpc--relay-end-reason
+                 "relay ended in Emacs while disconnected" relay event)))
     (push (cons pid reason)
           (gethash (tramp-rpc--connection-key vec) tramp-rpc--persist-discarded))
     (message "tramp-rpc: %s ended while %s is unreachable; its remote process is terminated on reconnect (%s)"
