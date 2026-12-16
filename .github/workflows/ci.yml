@@ -23,12 +23,16 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
+        with:
+          # cache-nix-action cannot merge store DBs from 3.25.0 and later:
+          # https://github.com/nix-community/cache-nix-action/issues/372
+          source-tag: v3.24.5
 
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-v4-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-v4-${{ runner.os }}-
+          primary-key: nix-v6-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: nix-v6-${{ runner.os }}-
           gc-max-store-size-linux: 8589934592
 
       - name: Build Linux CI dev shells
