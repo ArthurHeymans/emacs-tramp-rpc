@@ -74,6 +74,11 @@
                     package = arch.callPackage ./default.nix { };
                     system = arch.stdenv.hostPlatform.system;
                   }) archs,
+                  # Emacs 31.1 and later bundle a new enough Tramp.  Emacs 32
+                  # also dropped tramp-archive.el, and the pinned snapshot
+                  # below fails to native-compile against it (#396).
+                  useBuiltinTramp ? lib.versionAtLeast emacs.version "31.1",
+                  emacs,
                   lib,
                   melpaBuild,
                   msgpack,
@@ -113,10 +118,11 @@
                     install -m755 -D ${server.package}/bin/tramp-rpc-server $out/share/emacs/site-lisp/elpa/${pname}-${version}/binaries/${server.system}/tramp-rpc-server
                   '') serverPackages;
 
-                  packageRequires = [
-                    trampForTrampRpc
-                    msgpack
-                  ];
+                  packageRequires = lib.optional (!useBuiltinTramp) trampForTrampRpc ++ [ msgpack ];
+
+                  # CI tests older Emacs too, so it needs this TRAMP even
+                  # when the package itself uses the bundled one.
+                  passthru.pinnedTramp = trampForTrampRpc;
                 }
               ) { };
             }
@@ -137,7 +143,10 @@
           ci-elisp-dependencies = pkgs.symlinkJoin {
             name = "tramp-rpc-ci-elisp-dependencies";
             paths = lib.unique (
-              epkgs.tramp-rpc.packageRequires ++ [ epkgs.package-lint ] ++ epkgs.package-lint.packageRequires
+              [ epkgs.tramp-rpc.pinnedTramp ]
+              ++ epkgs.tramp-rpc.packageRequires
+              ++ [ epkgs.package-lint ]
+              ++ epkgs.package-lint.packageRequires
             );
           };
           # Magit for the real-Magit suite only: the other jobs must keep
