@@ -5375,6 +5375,7 @@ the methods called."
           '(("target" "root" "/rpc:user@target:")
             ("target" "user" "/ssh:gw1:")))
          (rpc-vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (other-vec (tramp-dissect-file-name "/rpc:user@other:/path"))
          (sudo-vec (make-tramp-file-name
                     :method "sudo" :user "root"
                     :host "target" :localname "/path"))
@@ -5382,15 +5383,75 @@ the methods called."
                             :command '("cat")
                             :connection-type 'pipe
                             :noquery t))
+         (other-pty (make-process :name "tramp-rpc-test-other-pty"
+                                  :command '("cat")
+                                  :connection-type 'pipe
+                                  :noquery t))
          (tramp-rpc--connections (make-hash-table :test 'equal))
          (tramp-rpc--managed-processes (make-hash-table :test 'eq))
          (tramp-rpc--pid-index (make-hash-table :test 'equal)))
     (unwind-protect
         (progn
+          (tramp-rpc--track-managed-process
+           other-pty other-vec nil nil 'direct-ssh-pty)
+          (should-not (tramp-rpc--controlmaster-socket-shared-p sudo-vec))
           (tramp-rpc--track-managed-process pty rpc-vec nil nil 'direct-ssh-pty)
-          (should (tramp-rpc--controlmaster-socket-shared-p sudo-vec)))
-      (when (process-live-p pty)
-        (delete-process pty)))))
+          (should (tramp-rpc--controlmaster-socket-shared-p sudo-vec))
+          (delete-process pty)
+          (accept-process-output nil 0.01)
+          (should-not (tramp-rpc--controlmaster-socket-shared-p sudo-vec)))
+      (dolist (proc (list pty other-pty))
+        (when (process-live-p proc)
+          (delete-process proc))))))
+
+(ert-deftest tramp-rpc-mock-test-cleanup-all-reaps-orphan-pty-before-master ()
+  "`tramp-rpc-cleanup-all-connections' retires orphan PTYs before the master."
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (tramp-default-proxies-alist
+          '(("target" "root" "/rpc:user@target:")
+            ("target" "user" "/ssh:gw1:")))
+         (rpc-vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (sudo-vec (make-tramp-file-name
+                    :method "sudo" :user "root"
+                    :host "target" :localname "/path"))
+         (transport (make-process :name "tramp-rpc-test-transport"
+                                  :command '("cat")
+                                  :connection-type 'pipe
+                                  :noquery t))
+         (orphan (make-process :name "tramp-rpc-test-orphan-pty"
+                               :command '("cat")
+                               :connection-type 'pipe
+                               :noquery t))
+         (conn (tramp-rpc--make-connection :process transport :vec sudo-vec))
+         (tramp-rpc--connections (make-hash-table :test 'equal))
+         (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+         (tramp-rpc--pid-index (make-hash-table :test 'equal))
+         (tramp-rpc--watch-leases (make-hash-table :test 'equal))
+         (shared-at-cleanup 'not-called))
+    (unwind-protect
+        (progn
+          ;; Only the sudo connection remains registered; the orphan PTY
+          ;; belonged to a dead RPC connection sharing the same socket.
+          (puthash (tramp-rpc--connection-key sudo-vec) conn
+                   tramp-rpc--connections)
+          (tramp-rpc--track-managed-process
+           orphan rpc-vec nil nil 'direct-ssh-pty)
+          (cl-letf (((symbol-function 'tramp-rpc--cleanup-controlmaster)
+                     (lambda (target-vec)
+                       (setq shared-at-cleanup
+                             (tramp-rpc--controlmaster-socket-shared-p
+                              target-vec))))
+                    ((symbol-function 'tramp-rpc--cleanup-file-notify-for-connection)
+                     #'ignore)
+                    ((symbol-function 'tramp-rpc--clear-direnv-cache)
+                     #'ignore)
+                    ((symbol-function 'tramp-rpc--clear-file-metadata-caches)
+                     #'ignore))
+            (tramp-rpc-cleanup-all-connections))
+          (should-not shared-at-cleanup))
+      (dolist (proc (list transport orphan))
+        (when (process-live-p proc)
+          (delete-process proc))))))
 
 (ert-deftest tramp-rpc-mock-test-controlmaster-socket-single-pass-escape ()
   "Socket path expands tokens in one pass and matches OpenSSH's controlpath."

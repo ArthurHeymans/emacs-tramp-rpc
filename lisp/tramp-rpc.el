@@ -3457,12 +3457,15 @@ cleanup of all connections has run."
             (process (cdr generation)))
         (when (processp process)
           (tramp-rpc--cleanup-connection-generation
-           process vec "explicit global disconnect\n" :explicit-disconnect t)
-          (tramp-rpc--cleanup-controlmaster vec))))
+           process vec "explicit global disconnect\n" :explicit-disconnect t))))
     (clrhash tramp-rpc--watch-leases)
     (tramp-rpc--cleanup-file-notify-for-connection)
-    ;; Include direct SSH PTYs whose RPC generation died before global cleanup.
+    ;; Delete all remaining relays (including direct SSH PTYs whose RPC
+    ;; generation died earlier) before checking ControlMaster sharing.
     (tramp-rpc--cleanup-managed-processes)
+    (dolist (generation generations)
+      (when (processp (cdr generation))
+        (tramp-rpc--cleanup-controlmaster (car generation))))
     ;; Also kill orphaned auth buffers from failed connection attempts.
     (dolist (buf (buffer-list))
       (when (string-match-p "\\` \\*tramp-rpc-auth " (buffer-name buf))
