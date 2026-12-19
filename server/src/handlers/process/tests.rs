@@ -220,7 +220,9 @@ async fn push_read_failure_retains_process_when_termination_fails() {
             managed.delivery = Delivery::Pushing(push::OutputPush::noop());
         }
 
-        set_test_process_group_signal_error(Some(libc::EPERM));
+        // Use EIO rather than EPERM: on macOS, EPERM from a process-group
+        // signal falls back to signalling the PTY leader directly.
+        set_test_process_group_signal_error(Some(libc::EIO));
         push::handle_push_read_failure(pid, pty).await;
         set_test_process_group_signal_error(None);
 

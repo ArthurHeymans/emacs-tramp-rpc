@@ -895,7 +895,7 @@ our prefetch command/key."
     (and safe rest)))
 
 (defun tramp-rpc-magit--git-output-flag-p (args)
-  "Return non-nil if ARGS contains a `--output' option before `--'."
+  "Return non-nil if ARGS contain a `--output' option before `--'."
   (let ((found nil))
     (while (and args (not found) (not (equal (car args) "--")))
       (when (let ((arg (car args)))
