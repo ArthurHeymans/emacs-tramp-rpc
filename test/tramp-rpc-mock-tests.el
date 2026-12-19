@@ -3308,7 +3308,51 @@ registry."
       (tramp-rpc-magit--process-cache-store
        "git" '("update-index" "--refresh") 1 "")
       (should-not (tramp-rpc-magit--process-cache-lookup
-                   "git" '("rev-parse" "--show-toplevel"))))))
+                   "git" '("rev-parse" "--show-toplevel")))
+      ;; Mutating commands must neither be cached nor keep a stale memo.
+      (dolist (cmd '(("add" "foo")
+                     ("commit" "-m" "msg")
+                     ("switch" "main")
+                     ("config" "edit")
+                     ("config" "user.name" "Alice")
+                     ("config" "--add" "k" "v")
+                     ("config" "--unset" "user.name")
+                     ("symbolic-ref" "-d" "HEAD")
+                     ("symbolic-ref" "HEAD" "refs/heads/main")
+                     ("remote" "add" "upstream" "https://example.invalid/repo")
+                     ("remote" "set-url" "origin" "https://example.invalid/repo")
+                     ("reflog" "expire" "--all")
+                     ("reflog" "write" "HEAD" "a" "b" "msg")
+                     ("diff" "--output=/tmp/patch")
+                     ("diff" "--output" "/tmp/patch")
+                     ("log" "--output=/tmp/patch")))
+        (tramp-rpc-magit--process-cache-store
+         "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+        (tramp-rpc-magit--process-cache-store "git" cmd 0 "")
+        (should-not (tramp-rpc-magit--process-cache-lookup "git" cmd))
+        (should-not (tramp-rpc-magit--process-cache-lookup
+                     "git" '("rev-parse" "--show-toplevel"))))
+      ;; Read-only config/symbolic-ref/remote/reflog forms remain cacheable.
+      (dolist (cmd '(("config" "user.name")
+                     ("config" "--bool" "--default" "false" "core.bare")
+                     ("config" "--list" "-z")
+                     ("config" "--get" "remote.origin.url")
+                     ("symbolic-ref" "--short" "HEAD")
+                     ("remote")
+                     ("remote" "get-url" "origin")
+                     ("reflog" "--format=%gd" "refs/stash")))
+        (tramp-rpc-magit--process-cache-store "git" cmd 0 "ok\n")
+        (should (equal (tramp-rpc-magit--process-cache-lookup "git" cmd)
+                       '(0 . "ok\n")))))))
+
+(ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
+  "Every git command queued by Magit prefetch passes the read-only allowlist."
+  (let ((entries (tramp-rpc-magit--prefetch-git-commands "/repo")))
+    (seq-doseq (entry entries)
+      (when (equal (alist-get 'cmd entry) "git")
+        (let* ((args (append (alist-get 'args entry) nil))
+               (core-args (tramp-rpc-magit--strip-git-prefix-args args)))
+          (should (tramp-rpc-magit--git-cacheable-args-p core-args)))))))
 
 (ert-deftest tramp-rpc-mock-test-git-process-cache-skips-admission-failures ()
   "Transient parallel admission failures are not stored as git results."
