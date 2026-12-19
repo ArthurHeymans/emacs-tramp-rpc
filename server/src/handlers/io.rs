@@ -252,6 +252,27 @@ pub async fn write(params: Value) -> HandlerResult {
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
+    enum WriteMode {
+        CreateNew { append: bool },
+        Append,
+        AtOffset { offset: u64, create_new: bool },
+        Truncate,
+    }
+
+    let write_mode = match (params.mustbenew, params.append, params.offset) {
+        (_, true, Some(_)) => {
+            return Err(RpcError::invalid_params(
+                "append and offset cannot both be specified",
+            ));
+        }
+        (true, append, None) => WriteMode::CreateNew { append },
+        (false, true, None) => WriteMode::Append,
+        // Seeking past EOF then writing is the sparse, zero-filled behavior
+        // Emacs expects for an integer `write-region' offset.
+        (create_new, false, Some(offset)) => WriteMode::AtOffset { offset, create_new },
+        (false, false, None) => WriteMode::Truncate,
+    };
+
     super::run_blocking("File write", move || {
         let path = params.path.resolve_sync();
         let path_str = path.to_string_lossy().into_owned();
@@ -263,26 +284,34 @@ pub async fn write(params: Value) -> HandlerResult {
         };
 
         let mut options = std::fs::OpenOptions::new();
-        if params.mustbenew {
-            options.write(true).create_new(true);
-            if params.append {
-                options.append(true);
+        let seek_offset = match write_mode {
+            WriteMode::CreateNew { append } => {
+                options.write(true).create_new(true).append(append);
+                None
             }
-        } else if params.append {
-            options.append(true).create(true);
-        } else if params.offset.is_some() {
-            // Seeking past EOF then writing is the sparse, zero-filled behavior
-            // Emacs expects for an integer `write-region' offset.
-            options.write(true).create(true);
-        } else {
-            options.write(true).create(true).truncate(true);
-        }
+            WriteMode::Append => {
+                options.append(true).create(true);
+                None
+            }
+            WriteMode::AtOffset { offset, create_new } => {
+                if create_new {
+                    options.write(true).create_new(true);
+                } else {
+                    options.write(true).create(true);
+                }
+                Some(offset)
+            }
+            WriteMode::Truncate => {
+                options.write(true).create(true).truncate(true);
+                None
+            }
+        };
 
         let mut file = options
             .open(&path)
             .map_err(|e| map_io_error(e, &path_str))?;
 
-        if let Some(offset) = params.offset {
+        if let Some(offset) = seek_offset {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| map_io_error(e, &path_str))?;
         }
@@ -2177,5 +2206,21 @@ mod tests {
             .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("os_errno")))
             .and_then(|(_, v)| v.as_i64());
         assert_eq!(errno, Some(i64::from(libc::EISDIR)));
+    }
+
+    #[tokio::test]
+    async fn write_rejects_append_with_offset() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let path = tmp.path().join("conflict");
+        let err = write(msgpack_map! {
+            "path" => path_value(&path),
+            "content" => Value::Binary(b"hi".to_vec()),
+            "append" => true,
+            "offset" => 1u64,
+        })
+        .await
+        .expect_err("append and offset must be mutually exclusive");
+        assert_eq!(err.code, RpcError::INVALID_PARAMS);
+        assert!(!path.exists());
     }
 }
