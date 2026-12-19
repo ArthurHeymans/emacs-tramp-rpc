@@ -542,7 +542,11 @@ ELOOP, and ENOTDIR errors to nil (the file effectively doesn't exist for stat)."
       (let ((params (append (tramp-rpc--encode-path localname)
                             (when lstat '((lstat . t))))))
         (condition-case err
-            (let ((stat (tramp-rpc--call vec "file.stat" params)))
+            ;; Suppress TRAMP's signal hook around the RPC call: it flattens
+            ;; `signal' data into a single string, destroying `error_kind' and
+            ;; `os_errno' before `tramp-rpc--stat-nonexistent-error-p' runs.
+            (let ((stat (let (signal-hook-function)
+                          (tramp-rpc--call vec "file.stat" params))))
               (when use-cache
                 (tramp-rpc--cache-file-stat-result vec localname stat lstat))
               stat)
@@ -917,8 +921,10 @@ signaled."
              (decode
               (lambda (local raw)
                 (condition-case err
-                    (let ((stat (tramp-rpc--batch-result-or-signal
-                                 "file.stat" local raw)))
+                    ;; Keep structured RPC error data intact for the handler.
+                    (let ((stat (let (signal-hook-function)
+                                  (tramp-rpc--batch-result-or-signal
+                                   "file.stat" local raw))))
                       (when use-cache
                         (tramp-rpc--cache-file-stat-result vec local stat nil))
                       stat)

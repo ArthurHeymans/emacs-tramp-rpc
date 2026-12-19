@@ -5129,8 +5129,12 @@ the methods called."
                         "file.stat" (car spec) -32000 (cdr spec)
                         "/tmp/file/.editorconfig"
                         `((error_kind . ,(car spec)) (os_errno . ,(cdr spec)))))))
-            (should-not (tramp-rpc--call-file-stat
-                         vec "/tmp/file/.editorconfig"))
+            ;; Bind `signal-hook-function' as `tramp-file-name-handler' does,
+            ;; so we catch flattening of structured RPC error data.
+            (let ((signal-hook-function #'tramp-signal-hook-function)
+                  (tramp-current-connection (list vec)))
+              (should-not (tramp-rpc--call-file-stat
+                           vec "/tmp/file/.editorconfig")))
             (should (gethash key tramp-rpc--file-stat-cache))
             (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
       (tramp-rpc--invalidate-cache-for-path filename))))
@@ -9901,7 +9905,10 @@ Becoming root needs no password here, but becoming deploy does."
                                    :data '((error_kind . "symlink_loop")
                                            (os_errno . 40)))
                              nil))))
-            (should-not (car (tramp-rpc--batch-follow-stats vec local "/tmp/other")))
+            (let ((signal-hook-function #'tramp-signal-hook-function)
+                  (tramp-current-connection (list vec)))
+              (should-not (car (tramp-rpc--batch-follow-stats
+                                vec local "/tmp/other"))))
             (should (gethash key tramp-rpc--file-stat-cache))
             (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
       (tramp-rpc--invalidate-cache-for-path
