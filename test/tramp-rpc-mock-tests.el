@@ -3123,7 +3123,7 @@ registry."
                     "/rpc:mock:/tmp/" nil
                     (lambda (event) (push event stopped)))
                    file-notify-descriptors)
-          ;; `file-notify--rm-descriptor' queues its stopped event through
+          ;; On Emacs 31, removing a descriptor queues its stopped event through
           ;; `insert-special-event'.  Deliver it synchronously so the callback
           ;; runs inside this test's dynamically bound descriptor tables.
           (cl-letf (((symbol-function 'insert-special-event)
@@ -3131,7 +3131,12 @@ registry."
             (tramp-rpc-mock-test--reset-state))
           (should-not (process-live-p descriptor))
           (should-not (gethash descriptor file-notify-descriptors))
-          (should (equal stopped `((,descriptor stopped "/rpc:mock:/tmp/")))))
+          (should (= (length stopped) 1))
+          (should (eq (nth 0 (car stopped)) descriptor))
+          (should (eq (nth 1 (car stopped)) 'stopped))
+          ;; Emacs 32 strips the trailing slash when delivering `stopped'.
+          (should (equal (directory-file-name (nth 2 (car stopped)))
+                         "/rpc:mock:/tmp")))
       (tramp-rpc--delete-file-notify-descriptor-process descriptor))))
 
 (ert-deftest tramp-rpc-mock-test-guarded-run-rejects-empty-and-skipped-selections ()
@@ -3368,7 +3373,36 @@ registry."
                      ("reflog" "--format=%gd" "refs/stash")))
         (tramp-rpc-magit--process-cache-store "git" cmd 0 "ok\n")
         (should (equal (tramp-rpc-magit--process-cache-lookup "git" cmd)
-                       '(0 . "ok\n")))))))
+                       '(0 . "ok\n"))))
+      ;; Through `tramp-rpc-handle-process-file' with a non-cacheable
+      ;; destination (as `magit-call-git' uses), read-only commands keep the
+      ;; status memo while mutating commands clear it.
+      (cl-letf (((symbol-function 'tramp-rpc--process-environment) #'ignore)
+                ((symbol-function 'tramp-rpc--decode-output)
+                 (lambda (output) output))
+                ((symbol-function 'tramp-rpc--call)
+                 (lambda (&rest _)
+                   '((exit_code . 0) (stdout . "") (stderr . "")))))
+        (with-temp-buffer
+          (tramp-rpc-magit--process-cache-store
+           "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+          (should (= 0 (tramp-rpc-handle-process-file
+                        "git" nil t nil "rev-parse" "--show-toplevel")))
+          (should (equal (tramp-rpc-magit--process-cache-lookup
+                          "git" '("rev-parse" "--show-toplevel"))
+                         '(0 . "/repo\n")))
+          (should (= 0 (tramp-rpc-handle-process-file
+                        "git" nil t nil "add" "foo")))
+          (should-not (tramp-rpc-magit--process-cache-lookup
+                       "git" '("rev-parse" "--show-toplevel")))
+          (tramp-rpc-magit--process-cache-store
+           "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+          (let ((process-environment
+                 (cons "GIT_INDEX_FILE=/tmp/other-index" process-environment)))
+            (should (= 0 (tramp-rpc-handle-process-file
+                          "git" nil nil nil "add" "foo"))))
+          (should-not (tramp-rpc-magit--process-cache-lookup
+                       "git" '("rev-parse" "--show-toplevel"))))))))
 
 (ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
   "Every git command queued by Magit prefetch passes the read-only allowlist."
@@ -3383,13 +3417,40 @@ registry."
   "Transient parallel admission failures are not stored as git results."
   (tramp-rpc-mock-test--with-git-process-cache
     (let* ((cmd-key (tramp-rpc-magit--process-cache-key "status"))
-           (results `((,cmd-key . ((exit_code . -1)
-                                   (stdout . "")
-                                   (stderr . "Parallel child admission timed out")
-                                   (not_admitted . t))))))
+           (results `(((key . ,cmd-key)
+                       (result . ((exit_code . -1)
+                                  (stdout . "")
+                                  (stderr . "Parallel child admission timed out")
+                                  (not_admitted . t)))))))
       (tramp-rpc-magit--store-command-results
        vec default-directory results)
       (should-not (gethash cmd-key cache)))))
+
+(ert-deftest tramp-rpc-mock-test-run-parallel-decode-does-not-intern-keys ()
+  "Decoding and storing `commands.run_parallel' results does not intern keys."
+  (tramp-rpc-mock-test--with-git-process-cache
+    (let* ((remote-path (format "/tmp/uninterned-%s" (random 1000000000)))
+           (unique-key (concat "state_file:" remote-path))
+           (tramp-rpc--file-exists-cache (make-hash-table :test 'equal))
+           (encoded (msgpack-encode
+                     `((id . 1)
+                       (result . [((key . ,unique-key)
+                                   (result . ((exit_code . 0)
+                                              (stdout . ""))))])))))
+      (should-not (intern-soft unique-key))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert encoded)
+        (let* ((decoded (tramp-rpc-protocol-decode-response
+                         (current-buffer) (point-min) (point-max)))
+               (entries (plist-get decoded :result)))
+          (tramp-rpc-magit--store-command-results vec default-directory entries)
+          (should (eq (tramp-rpc--cache-get
+                       tramp-rpc--file-exists-cache
+                       (tramp-rpc--file-cache-key
+                        vec (tramp-rpc-magit--remote-path vec remote-path)))
+                      t))))
+      (should-not (intern-soft unique-key)))))
 
 (ert-deftest tramp-rpc-mock-test-git-process-cache-requires-opt-in ()
   "Prefetched git output is ignored outside Magit's cache window."
@@ -4385,8 +4446,12 @@ the methods called."
           (should-not (gethash descriptor file-notify-descriptors))
           (should-not (tramp-rpc-handle-file-notify-valid-p descriptor))
           (should-not (process-live-p descriptor))
-          (should (equal stopped-events
-                         `((,descriptor stopped "/rpc:mock:/tmp/"))))
+          (should (= (length stopped-events) 1))
+          (should (eq (nth 0 (car stopped-events)) descriptor))
+          (should (eq (nth 1 (car stopped-events)) 'stopped))
+          ;; Emacs 32 strips the trailing slash when delivering `stopped'.
+          (should (equal (directory-file-name (nth 2 (car stopped-events)))
+                         "/rpc:mock:/tmp"))
           (should-not other-stopped-events)
           (should (gethash other-descriptor tramp-rpc--file-notify-descriptors))
           (should (gethash other-key tramp-rpc--watch-leases))
@@ -8768,7 +8833,7 @@ discard it for being unreadable."
                  (should (equal actual-vec vec))
                  (should (equal method "commands.run_parallel"))
                  (setq captured params)
-                 '((command . ((exit_code . 0)))))))
+                 '(((key . "command") (result . ((exit_code . 0))))))))
       (tramp-rpc-magit--run-parallel
        vec directory
        [( (key . "command") (cmd . "git") (args . ["status"]))])
@@ -11328,7 +11393,8 @@ connection deploys it, so the caller must ensure the binary and retry."
     ;; Seed state_file and truename under hidden proxy hop-a.
     (tramp-rpc-magit--store-command-results
      vec-proxy hopless-dir
-     '(("state_file:/repo/.git/MERGE_HEAD" . ((exit_code . 0)))) t)
+     '(((key . "state_file:/repo/.git/MERGE_HEAD")
+        (result . ((exit_code . 0))))) t)
     (tramp-rpc-magit--cache-file-truename vec-proxy "/repo/a" '((path . "/proxy-a/a")))
     ;; Seed file-in-directory-p truename under hidden proxy hop-a.
     (cl-letf (((symbol-function 'tramp-rpc--call-batch)

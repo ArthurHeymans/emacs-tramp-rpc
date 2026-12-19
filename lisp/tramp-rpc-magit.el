@@ -61,7 +61,7 @@
 ;; Prefetch batches common status queries with commands.run_parallel;
 ;; a second phase handles refs and gitdirs discovered by the first batch.
 ;; The server runs Tokio-managed child processes and returns
-;; {key: {exit_code, stdout, stderr}}.  The process-file cache keeps
+;; [{key, result: {exit_code, stdout, stderr, ...}}].  The process-file cache keeps
 ;; (exit-code . stdout) for callers that discard stderr.  Commands needing
 ;; diagnostics or ordered merged output bypass that cache.
 
@@ -482,10 +482,8 @@ VEC is the TRAMP connection vector."
                     (or (tramp-rpc-magit--valid-process-cache key vec)
                         (make-hash-table :test 'equal)))))
       (dolist (entry results)
-        (let* ((cmd-key (if (symbolp (car entry))
-                            (symbol-name (car entry))
-                          (car entry)))
-               (data (cdr entry))
+        (let* ((cmd-key (alist-get 'key entry))
+               (data (alist-get 'result entry))
                (exit-code (alist-get 'exit_code data)))
           ;; Never cache timed-out, rejected, or failed-to-run commands as
           ;; real git results for the whole TTL.
@@ -1080,7 +1078,8 @@ cache.  Also fetch ancestor markers."
                (results (tramp-rpc-magit--run-parallel
                          v directory commands)))
           (when results
-            ;; Each result entry is (key . {exit_code, stdout, stderr}).  Git
+            ;; Each result entry is an alist with `key' and `result' fields,
+            ;; where `result' holds {exit_code, stdout, stderr, ...}.  Git
             ;; command results are stored as (exit-code . decoded-stdout), while
             ;; state file checks (key starts with "state_file:") populate the
             ;; file-exists cache.
@@ -1624,8 +1623,54 @@ Removes handlers."
   ;; Remove all handlers.
   (tramp-rpc-magit-disable)
   (tramp-rpc-projectile-disable)
+  (remove-hook 'tramp-rpc-file-exists-cache-functions
+               #'tramp-rpc-magit--file-exists-p)
+  (when (eq tramp-rpc-process-file-cache-lookup-function
+            #'tramp-rpc-magit--process-cache-lookup)
+    (setq tramp-rpc-process-file-cache-lookup-function nil))
+  (remove-hook 'tramp-rpc-process-file-after-run-functions
+               #'tramp-rpc-magit--process-file-after-run)
   ;; Return nil to allow normal unload to proceed
   nil)
+
+(defun tramp-rpc-magit--process-file-after-run
+    (vec directory program args infile cache-output-p exit-code stdout)
+  "Update Magit caches after `process.run' completes for PROGRAM ARGS.
+VEC identifies the remote connection and DIRECTORY is the working directory.
+When CACHE-OUTPUT-P is non-nil and the git command is read-only with a safe
+environment and nil INFILE, store EXIT-CODE and STDOUT in the process cache.
+Otherwise, clear the active status memo on mutating or unsafe git commands
+even for non-cacheable destinations (such as `magit-call-git').  When INFILE
+is nil and the command is `git update-index --refresh', trigger a prefetch."
+  (when (or (string-suffix-p "/git" program)
+            (string= "git" program))
+    (let* ((core-args (tramp-rpc-magit--strip-git-prefix-args args))
+           (safe-env (tramp-rpc-magit--git-cache-safe-environment-p)))
+      (if (and cache-output-p
+               (null infile)
+               safe-env
+               (tramp-rpc-magit--git-cacheable-args-p core-args))
+          (tramp-rpc-magit--process-cache-store program args exit-code stdout)
+        ;; Even when stdout/stderr are merged, sent to a buffer, or run with
+        ;; extra GIT_* variables, a non-cacheable git command invalidates any
+        ;; active pre-snapshot status memo.
+        (when (and tramp-rpc-magit--status-memo
+                   (bound-and-true-p tramp-rpc-magit--allow-process-cache)
+                   (not (and (null infile)
+                             safe-env
+                             (tramp-rpc-magit--git-cacheable-args-p core-args))))
+          (clrhash tramp-rpc-magit--status-memo)))
+      ;; Let the real `update-index --refresh' run, then build the read snapshot
+      ;; used by later Magit calls.  It exits 1 when tracked files need an update,
+      ;; which is the usual state of a worktree with changes.
+      (when (and (null infile)
+                 (bound-and-true-p tramp-rpc-magit--allow-process-cache)
+                 (memql exit-code '(0 1))
+                 safe-env
+                 (equal (car core-args) "update-index")
+                 (member "--refresh" core-args))
+        (tramp-rpc-magit--clear-status-cache-for-connection vec)
+        (tramp-rpc-magit--prefetch directory)))))
 
 ;; Prefetched status output is keyed by connection and stale as soon as the
 ;; server reports a change or the connection is retired.  Ancestor scans
@@ -1637,6 +1682,12 @@ Removes handlers."
           #'tramp-rpc-magit--clear-status-cache-for-paths t)
 (add-hook 'tramp-rpc-cache-invalidate-functions
           #'tramp-rpc-magit--cache-invalidated t)
+(add-hook 'tramp-rpc-file-exists-cache-functions
+          #'tramp-rpc-magit--file-exists-p t)
+(setq tramp-rpc-process-file-cache-lookup-function
+      #'tramp-rpc-magit--process-cache-lookup)
+(add-hook 'tramp-rpc-process-file-after-run-functions
+          #'tramp-rpc-magit--process-file-after-run t)
 
 (provide 'tramp-rpc-magit)
 ;;; tramp-rpc-magit.el ends here

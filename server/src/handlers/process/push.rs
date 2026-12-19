@@ -136,7 +136,7 @@ pub(super) async fn handle_push_read_failure(pid: u32, pty: bool) {
     let shared = registry()
         .lock()
         .get(&pid)
-        .map(|managed| Arc::clone(&managed.shared_exit_status));
+        .map(|managed| Arc::clone(&managed.exit_status));
     let terminated = if pty {
         terminate_pty_process(pid, Termination::Close).await
     } else {

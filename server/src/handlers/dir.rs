@@ -9,7 +9,7 @@
 //! - Single-pass batch NSS resolution for distinct uid/gids
 //! - Synchronous blocking task to avoid per-entry async overhead
 
-use crate::protocol::{DirEntry, FileAttributes, FileType, RpcError, RpcPath, from_value};
+use crate::protocol::{DirEntry, FileAttributes, FileType, RpcPath, parse_params};
 use rmpv::Value;
 use rustix::fs::{AtFlags, Dir, FileType as RustixFileType, Mode, OFlags, Stat};
 use serde::Deserialize;
@@ -33,22 +33,32 @@ fn stat_time_to_i64<T: TryInto<i64>>(time: T) -> i64 {
     time.try_into().unwrap_or(0)
 }
 
+struct StatFields {
+    atime: i64,
+    atime_nsec: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+}
+
 #[inline]
-fn extract_stat_fields(stat_buf: &Stat) -> (i64, i64, i64, i64, i64, i64, u32) {
+fn extract_stat_fields(stat_buf: &Stat) -> StatFields {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     let mode = stat_buf.st_mode as u32;
     #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
     let mode = stat_buf.st_mode;
 
-    (
-        stat_time_to_i64(stat_buf.st_atime),
-        stat_time_to_i64(stat_buf.st_atime_nsec),
-        stat_time_to_i64(stat_buf.st_mtime),
-        stat_time_to_i64(stat_buf.st_mtime_nsec),
-        stat_time_to_i64(stat_buf.st_ctime),
-        stat_time_to_i64(stat_buf.st_ctime_nsec),
+    StatFields {
+        atime: stat_time_to_i64(stat_buf.st_atime),
+        atime_nsec: stat_time_to_i64(stat_buf.st_atime_nsec),
+        mtime: stat_time_to_i64(stat_buf.st_mtime),
+        mtime_nsec: stat_time_to_i64(stat_buf.st_mtime_nsec),
+        ctime: stat_time_to_i64(stat_buf.st_ctime),
+        ctime_nsec: stat_time_to_i64(stat_buf.st_ctime_nsec),
         mode,
-    )
+    }
 }
 
 #[inline]
@@ -93,8 +103,7 @@ fn get_file_attributes_at_raw(
         None
     };
 
-    let (atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec, mode) =
-        extract_stat_fields(&stat_buf);
+    let fields = extract_stat_fields(&stat_buf);
 
     Some(FileAttributes {
         file_type,
@@ -103,14 +112,14 @@ fn get_file_attributes_at_raw(
         gid: stat_buf.st_gid,
         uname: None,
         gname: None,
-        atime,
-        atime_nsec,
-        mtime,
-        mtime_nsec,
-        ctime,
-        ctime_nsec,
+        atime: fields.atime,
+        atime_nsec: fields.atime_nsec,
+        mtime: fields.mtime,
+        mtime_nsec: fields.mtime_nsec,
+        ctime: fields.ctime,
+        ctime_nsec: fields.ctime_nsec,
         size: stat_buf.st_size as u64,
-        mode,
+        mode: fields.mode,
         inode: stat_buf.st_ino as u64,
         dev: stat_buf.st_dev as u64,
         link_target,
@@ -134,7 +143,7 @@ pub async fn list(params: Value) -> HandlerResult {
         true
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -337,7 +346,7 @@ pub async fn create(params: Value) -> HandlerResult {
         0o755
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
     let parents = params.parents;
@@ -385,7 +394,7 @@ pub async fn remove(params: Value) -> HandlerResult {
         recursive: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();

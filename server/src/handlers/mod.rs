@@ -12,7 +12,7 @@ pub mod system;
 use crate::msgpack_map;
 use crate::protocol::{
     DispatchOutcome, Method, PostSendAction, Request, Response, RpcError, encoded_msgpack_len,
-    from_value,
+    parse_params,
 };
 use futures::{StreamExt, TryStreamExt};
 use rmpv::Value;
@@ -42,11 +42,7 @@ pub async fn dispatch(request: Request) -> DispatchOutcome {
         Method::Batch => {
             let result = batch_execute(params).await;
             let response = match result {
-                Ok(value) => Response::success(id.clone(), value),
-                Err(error) => Response::error(Some(id.clone()), error),
-            };
-            let response = match validate_batch_response_size(&response, crate::MAX_FRAME_SIZE) {
-                Ok(()) => response,
+                Ok(value) => Response::success(id, value),
                 Err(error) => Response::error(Some(id), error),
             };
             DispatchOutcome::new(response)
@@ -105,21 +101,6 @@ where
     futures::stream::iter(futures).buffered(BATCH_CONCURRENCY)
 }
 
-fn validate_batch_response_size(
-    response: &Response,
-    max_frame_size: usize,
-) -> Result<(), RpcError> {
-    let encoded_size = encoded_msgpack_len(response).map_err(|error| {
-        RpcError::internal_error(format!("Failed to encode batch response: {error}"))
-    })?;
-    if encoded_size > max_frame_size {
-        return Err(RpcError::internal_error(
-            "Batch response exceeds maximum frame size",
-        ));
-    }
-    Ok(())
-}
-
 /// Execute multiple RPC requests in a single batch
 async fn batch_execute(params: Value) -> HandlerResult {
     #[derive(serde::Deserialize)]
@@ -138,8 +119,7 @@ async fn batch_execute(params: Value) -> HandlerResult {
         params: Value,
     }
 
-    let batch_params: BatchParams =
-        from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let batch_params: BatchParams = parse_params(params)?;
     if batch_params.requests.len() > MAX_BATCH_ENTRIES {
         return Err(RpcError::invalid_params(format!(
             "batch requests cannot exceed {MAX_BATCH_ENTRIES} entries"
@@ -152,36 +132,10 @@ async fn batch_execute(params: Value) -> HandlerResult {
         // synthetic Request/Response pair.
         // A started process pushes output only after its top-level
         // response; inside a batch it would stay silent forever.
-        let routed = match req.method {
-            Method::ProcessStart => Err(RpcError::invalid_params(
-                "process.start must be sent as its own request",
-            )),
-            Method::ProcessStartPty => Err(RpcError::invalid_params(
-                "process.start_pty must be sent as its own request",
-            )),
-            Method::Batch => Err(RpcError::method_not_found("batch")),
-            method => route(method, req.params).await,
-        };
+        let routed = route(req.method, req.params).await;
         let result = match routed {
             Ok(value) => msgpack_map! { "result" => value },
-            Err(error) => {
-                let mut error_fields = vec![
-                    (
-                        Value::String("code".into()),
-                        Value::Integer(error.code.into()),
-                    ),
-                    (
-                        Value::String("message".into()),
-                        Value::String(error.message.into()),
-                    ),
-                ];
-                if let Some(data) = error.data {
-                    error_fields.push((Value::String("data".into()), data));
-                }
-                msgpack_map! {
-                    "error" => Value::Map(error_fields)
-                }
-            }
+            Err(error) => msgpack_map! { "error" => error.into_value() },
         };
         Ok::<Value, RpcError>(result)
     }))
@@ -237,14 +191,12 @@ async fn route(method: Method, params: Value) -> HandlerResult {
 
         // Process operations
         Method::ProcessRun => process::run(params).await,
-        Method::ProcessStart => process::start(params).await,
         Method::ProcessWrite => process::write(params).await,
         Method::ProcessCloseStdin => process::close_stdin(params).await,
         Method::ProcessKill => process::kill(params).await,
         Method::ProcessSignal => process::signal_pid(params).await,
 
         // PTY (pseudo-terminal) process operations
-        Method::ProcessStartPty => process::start_pty(params).await,
         Method::ProcessWritePty => process::write_pty(params).await,
         Method::ProcessResizePty => process::resize_pty(params).await,
         Method::ProcessKillPty => process::kill_pty(params).await,
@@ -271,8 +223,16 @@ async fn route(method: Method, params: Value) -> HandlerResult {
         Method::WatchAdd => crate::watcher::handle_add(params).await,
         Method::WatchRemove => crate::watcher::handle_remove(params).await,
 
-        // Note: "batch" is handled at top level only (no recursion)
+        // Intercepted by `dispatch` and rejected in `batch_execute` because
+        // batching cannot recurse and started processes only push output after
+        // their own top-level response is sent.
         Method::Batch => Err(RpcError::method_not_found("batch")),
+        Method::ProcessStart => Err(RpcError::invalid_params(
+            "process.start must be sent as its own request",
+        )),
+        Method::ProcessStartPty => Err(RpcError::invalid_params(
+            "process.start_pty must be sent as its own request",
+        )),
         Method::Unknown(name) => Err(RpcError::method_not_found(&name)),
     }
 }
@@ -282,6 +242,7 @@ mod tests {
     use super::*;
 
     use crate::msgpack_map;
+    use crate::protocol::from_value;
     use futures::StreamExt;
     use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;
@@ -411,19 +372,6 @@ mod tests {
             nested_error_code,
             Some(i64::from(RpcError::METHOD_NOT_FOUND))
         );
-
-        let result = msgpack_map! {
-            "results" => Value::Array(vec![Value::Binary(vec![0; 64])]),
-        };
-        let response = Response::success(crate::protocol::RequestId::Number(99), result.clone());
-        let inner_size = encoded_msgpack_len(&result).unwrap();
-        let frame_size = encoded_msgpack_len(&response).unwrap();
-        assert!(frame_size > inner_size);
-        let frame_error = validate_batch_response_size(&response, inner_size)
-            .expect_err("response envelope must count toward the frame limit");
-        assert_eq!(frame_error.code, RpcError::INTERNAL_ERROR);
-        validate_batch_response_size(&response, frame_size)
-            .expect("a response exactly at the frame limit is legal");
     }
 
     #[tokio::test]

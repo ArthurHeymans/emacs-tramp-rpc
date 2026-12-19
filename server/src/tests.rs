@@ -751,7 +751,7 @@ async fn test_commands_run_parallel_stdin_broken_pipe_preserves_output() {
     )]))
     .await
     .unwrap();
-    let entry = map_get(&result, "head").unwrap();
+    let entry = parallel_result(&result, "head");
     assert_eq!(
         map_get(entry, "stdout"),
         Some(&Value::Binary(b"xxxxx".to_vec()))
@@ -812,7 +812,7 @@ async fn test_commands_run_parallel_uses_batch_environment_for_lookup() {
     ]))
     .await
     .unwrap();
-    let entry = map_get(&result, "probe").unwrap();
+    let entry = parallel_result(&result, "probe");
     assert_eq!(
         map_get(entry, "stdout"),
         Some(&Value::Binary(b"selected".to_vec()))
@@ -840,13 +840,13 @@ async fn test_commands_run_parallel_stdin() {
     )]))
     .await
     .unwrap();
-    let output = match map_get(map_get(&result, "cat").unwrap(), "stdout").unwrap() {
+    let output = match map_get(parallel_result(&result, "cat"), "stdout").unwrap() {
         Value::Binary(output) => output,
         value => panic!("expected binary stdout, got {value:?}"),
     };
     assert_eq!(output, b"input");
     assert_eq!(
-        map_get(map_get(&result, "empty").unwrap(), "stdout"),
+        map_get(parallel_result(&result, "empty"), "stdout"),
         Some(&Value::Binary(vec![]))
     );
 }
@@ -870,7 +870,7 @@ async fn test_commands_run_parallel_signal_exit_code() {
     )]))
     .await
     .unwrap();
-    let entry = map_get(&result, "signal").unwrap();
+    let entry = parallel_result(&result, "signal");
     assert_eq!(
         map_get(entry, "exit_code").and_then(Value::as_i64),
         Some(143)
@@ -907,7 +907,7 @@ async fn test_commands_run_parallel_stdin_closed_early_completes() {
     .await
     .expect("closed stdin must not hang")
     .unwrap();
-    let entry = map_get(&result, "closed").unwrap();
+    let entry = parallel_result(&result, "closed");
     assert_eq!(
         map_get(entry, "stdout"),
         Some(&Value::Binary(b"done".to_vec()))
@@ -995,6 +995,16 @@ fn map_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
             .find(|(k, _)| k.as_str() == Some(key))
             .map(|(_, v)| v)
     })
+}
+
+fn parallel_result<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value
+        .as_array()
+        .expect("commands.run_parallel must return an array")
+        .iter()
+        .find(|item| map_get(item, "key").and_then(Value::as_str) == Some(key))
+        .and_then(|item| map_get(item, "result"))
+        .unwrap_or_else(|| panic!("missing parallel result for key {key:?}"))
 }
 
 fn map_get_code(value: &Value) -> Option<i32> {

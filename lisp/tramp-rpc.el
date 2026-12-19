@@ -579,11 +579,24 @@ inhibition bypasses the stored entry without purging it."
           (if stat-cached t nil)
         (tramp-rpc--cache-lookup tramp-rpc--file-exists-cache cache-key vec)))))
 
+(defun tramp-rpc--lookup-external-file-exists (filename)
+  "Query `tramp-rpc-file-exists-cache-functions' for FILENAME."
+  (let ((result 'not-cached))
+    (run-hook-wrapped
+     'tramp-rpc-file-exists-cache-functions
+     (lambda (fn)
+       (let ((value (funcall fn filename)))
+         (unless (eq value 'not-cached)
+           (setq result value)
+           t))))
+    result))
+
 (defun tramp-rpc-handle-file-exists-p (filename)
   "Like `file-exists-p' for TRAMP-RPC files.
-Uses TRAMP-RPC caches and Magit ancestor scan data before falling back to a
-single `file.stat' RPC.  This avoids latency-amplified marker scans from
-Projectile, project.el, and editorconfig during Magit section expansion.
+Uses TRAMP-RPC caches and registered external file-exists caches before
+falling back to a single `file.stat' RPC.  This avoids latency-amplified
+marker scans from Projectile, project.el, and editorconfig during Magit
+section expansion.
 FILENAME is the file name being handled."
   (or
    ;; Preserve TRAMP's completion/root and non-essential fast paths, but avoid
@@ -607,7 +620,7 @@ FILENAME is the file name being handled."
             (t
              (pcase (if (eq remote-file-name-inhibit-cache t)
                         'not-cached
-                      (tramp-rpc-magit--file-exists-p expanded))
+                      (tramp-rpc--lookup-external-file-exists expanded))
                ('not-cached
                 (pcase (tramp-rpc--file-exists-cache-lookup expanded v)
                   ('not-cached
@@ -632,7 +645,7 @@ A directory must be searchable, not necessarily readable."
 Use cached missing marker results, otherwise ask the remote kernel."
   (pcase (if (eq remote-file-name-inhibit-cache t)
              'not-cached
-           (tramp-rpc-magit--file-exists-p filename))
+           (tramp-rpc--lookup-external-file-exists filename))
     ('nil nil)
     (_ (tramp-rpc--file-access-p filename "r"))))
 
@@ -2741,8 +2754,8 @@ connection."
     (program &optional infile destination _display &rest args)
   "Like `process-file' for TRAMP-RPC files.
 Resolves PROGRAM path and loads direnv environment from working directory.
-When `tramp-rpc-magit--process-caches' is populated (during magit
-refresh), git commands are served from the prefetch cache when possible.
+When `tramp-rpc-process-file-cache-lookup-function' is set (e.g. during
+Magit refresh), eligible commands are served from cache when possible.
 INFILE is the input file name.
 DESTINATION controls where standard output and error are sent, as for
 `process-file'.
@@ -2751,11 +2764,13 @@ ARGS contains the original function arguments."
     ;; Unquote localname in case of file-name-quoted paths (e.g. /: prefix),
     ;; and treat an empty one as the remote home directory.
     (setq localname (tramp-rpc--process-directory localname))
-    ;; Try serving from magit prefetch cache first (no RPC needed)
+    ;; Try serving from the external process-file cache first (no RPC needed).
     (let* ((cache-output-p (and (null infile)
                                 (tramp-rpc--process-file-cache-output-p destination)))
-           (cached (when cache-output-p
-                     (tramp-rpc-magit--process-cache-lookup program args))))
+           (cached (when (and cache-output-p
+                              tramp-rpc-process-file-cache-lookup-function)
+                     (funcall tramp-rpc-process-file-cache-lookup-function
+                              program args))))
       (if cached
           ;; Cache hit - serve from prefetch
           (let ((exit-code (car cached))
@@ -2819,31 +2834,10 @@ ARGS contains the original function arguments."
                             (stderr (tramp-rpc--decode-output
                                      (alist-get 'stderr result))))
 
-                        ;; Never let merged diagnostics poison stdout-only
-                        ;; cache entries used by subsequent Magit calls.
-                        (when cache-output-p
-                          (tramp-rpc-magit--process-cache-store
-                           program args exit-code stdout))
-
-                        ;; Let the real `update-index --refresh' run, then
-                        ;; build the read snapshot used by later Magit calls.
-                        ;; It exits 1 when tracked files need an update, which
-                        ;; is the usual state of a worktree with changes.
-                        (when (and
-                               (null infile)
-                               (bound-and-true-p
-                                tramp-rpc-magit--allow-process-cache)
-                               (or (string-suffix-p "/git" program)
-                                   (string= "git" program))
-                               (memql exit-code '(0 1))
-                               (tramp-rpc-magit--git-cache-safe-environment-p))
-                          (let ((core-args
-                                 (tramp-rpc-magit--strip-git-prefix-args args)))
-                            (when (and
-                                   (equal (car core-args) "update-index")
-                                   (member "--refresh" core-args))
-                              (tramp-rpc-magit--clear-status-cache-for-connection v)
-                              (tramp-rpc-magit--prefetch default-directory))))
+                        (run-hook-with-args
+                         'tramp-rpc-process-file-after-run-functions
+                         v default-directory program args infile
+                         cache-output-p exit-code stdout)
 
                         (tramp-rpc--route-process-file-output
                          destination stdout stderr)
