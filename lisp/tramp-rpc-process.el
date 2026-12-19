@@ -855,10 +855,11 @@ EVENT is the process event string."
       (when-let* ((stderr-process (tramp-rpc-remote-process-stderr-process info)))
         (when (process-live-p stderr-process)
           (tramp-rpc--best-effort (delete-process stderr-process))))
-      (tramp-rpc--call-user-sentinel-once
-       proc user-sentinel (tramp-rpc--remote-exit-event proc event))
-      (tramp-rpc--clear-delivery-state proc)
-      (tramp-rpc--unindex-managed-process proc info))))
+      (unwind-protect
+          (tramp-rpc--call-user-sentinel-once
+           proc user-sentinel (tramp-rpc--remote-exit-event proc event))
+        (tramp-rpc--clear-delivery-state proc)
+        (tramp-rpc--unindex-managed-process proc info)))))
 
 (defun tramp-rpc--remote-exit-event (process fallback)
   "Return the sentinel event for the remote exit of PROCESS.
@@ -1508,12 +1509,13 @@ EVENT is the process event string."
                              `((pid . ,(tramp-rpc-remote-process-pid info))
                                (signal . 9))
                              (tramp-rpc-remote-process-connection info)))))
-      (tramp-rpc--call-user-sentinel-once
-       process (tramp-rpc--user-sentinel process)
-       (tramp-rpc--remote-exit-event process event))
-      ;; Run after the wrapped/user sentinel has observed the exit.
-      (tramp-rpc--clear-delivery-state process)
-      (tramp-rpc--unindex-managed-process process info))))
+      (unwind-protect
+          (tramp-rpc--call-user-sentinel-once
+           process (tramp-rpc--user-sentinel process)
+           (tramp-rpc--remote-exit-event process event))
+        ;; Run after the wrapped/user sentinel has observed the exit.
+        (tramp-rpc--clear-delivery-state process)
+        (tramp-rpc--unindex-managed-process process info)))))
 
 ;; ============================================================================
 ;; PTY window resize support (non-blocking)

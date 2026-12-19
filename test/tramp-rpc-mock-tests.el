@@ -2417,6 +2417,31 @@ same process before the older chunks are written."
           (should-not (gethash process tramp-rpc--managed-processes)))
       (when (process-live-p process) (delete-process process)))))
 
+(ert-deftest tramp-rpc-mock-test-sentinel-error-still-cleans-relay-state ()
+  "Pipe and PTY sentinels clean up relay state when a user sentinel errors."
+  (let ((vec (tramp-dissect-file-name "/rpc:mock:/tmp/")))
+    (dolist (kind '(pipe pty))
+      (let* ((process (make-pipe-process :name "sentinel-error" :noquery t))
+             (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+             (tramp-rpc--pid-index (make-hash-table :test 'equal))
+             (sentinel (lambda (_proc _event) (error "boom"))))
+        (unwind-protect
+            (progn
+              (tramp-rpc-mock-test--remote-state process :user-sentinel sentinel)
+              (tramp-rpc-mock-test--track-process
+               process :vec vec :pid 77 :kind kind)
+              (cl-letf (((symbol-function 'process-status) (lambda (_) 'exit))
+                        ((symbol-function 'tramp-rpc--kill-remote-process) #'ignore)
+                        ((symbol-function 'tramp-rpc--call) #'ignore))
+                (should-error
+                 (if (eq kind 'pty)
+                     (tramp-rpc--pty-sentinel process "finished\n")
+                   (tramp-rpc--pipe-process-sentinel process "finished\n" sentinel))
+                 :type 'error))
+              (should-not (gethash process tramp-rpc--managed-processes))
+              (should (= (hash-table-count tramp-rpc--pid-index) 0)))
+          (when (process-live-p process) (delete-process process)))))))
+
 (ert-deftest tramp-rpc-mock-test-transport-death-wakes-sync-call ()
   "A synchronous call reports transport death without waiting for timeout."
   (let* ((vec (tramp-dissect-file-name "/rpc:sync-death:/tmp/"))
