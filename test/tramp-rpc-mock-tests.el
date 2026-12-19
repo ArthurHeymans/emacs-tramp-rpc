@@ -2417,6 +2417,31 @@ same process before the older chunks are written."
           (should-not (gethash process tramp-rpc--managed-processes)))
       (when (process-live-p process) (delete-process process)))))
 
+(ert-deftest tramp-rpc-mock-test-sentinel-error-still-cleans-relay-state ()
+  "Pipe and PTY sentinels clean up relay state when a user sentinel errors."
+  (let ((vec (tramp-dissect-file-name "/rpc:mock:/tmp/")))
+    (dolist (kind '(pipe pty))
+      (let* ((process (make-pipe-process :name "sentinel-error" :noquery t))
+             (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+             (tramp-rpc--pid-index (make-hash-table :test 'equal))
+             (sentinel (lambda (_proc _event) (error "boom"))))
+        (unwind-protect
+            (progn
+              (tramp-rpc-mock-test--remote-state process :user-sentinel sentinel)
+              (tramp-rpc-mock-test--track-process
+               process :vec vec :pid 77 :kind kind)
+              (cl-letf (((symbol-function 'process-status) (lambda (_) 'exit))
+                        ((symbol-function 'tramp-rpc--kill-remote-process) #'ignore)
+                        ((symbol-function 'tramp-rpc--call) #'ignore))
+                (should-error
+                 (if (eq kind 'pty)
+                     (tramp-rpc--pty-sentinel process "finished\n")
+                   (tramp-rpc--pipe-process-sentinel process "finished\n" sentinel))
+                 :type 'error))
+              (should-not (gethash process tramp-rpc--managed-processes))
+              (should (= (hash-table-count tramp-rpc--pid-index) 0)))
+          (when (process-live-p process) (delete-process process)))))))
+
 (ert-deftest tramp-rpc-mock-test-transport-death-wakes-sync-call ()
   "A synchronous call reports transport death without waiting for timeout."
   (let* ((vec (tramp-dissect-file-name "/rpc:sync-death:/tmp/"))
@@ -3308,7 +3333,51 @@ registry."
       (tramp-rpc-magit--process-cache-store
        "git" '("update-index" "--refresh") 1 "")
       (should-not (tramp-rpc-magit--process-cache-lookup
-                   "git" '("rev-parse" "--show-toplevel"))))))
+                   "git" '("rev-parse" "--show-toplevel")))
+      ;; Mutating commands must neither be cached nor keep a stale memo.
+      (dolist (cmd '(("add" "foo")
+                     ("commit" "-m" "msg")
+                     ("switch" "main")
+                     ("config" "edit")
+                     ("config" "user.name" "Alice")
+                     ("config" "--add" "k" "v")
+                     ("config" "--unset" "user.name")
+                     ("symbolic-ref" "-d" "HEAD")
+                     ("symbolic-ref" "HEAD" "refs/heads/main")
+                     ("remote" "add" "upstream" "https://example.invalid/repo")
+                     ("remote" "set-url" "origin" "https://example.invalid/repo")
+                     ("reflog" "expire" "--all")
+                     ("reflog" "write" "HEAD" "a" "b" "msg")
+                     ("diff" "--output=/tmp/patch")
+                     ("diff" "--output" "/tmp/patch")
+                     ("log" "--output=/tmp/patch")))
+        (tramp-rpc-magit--process-cache-store
+         "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+        (tramp-rpc-magit--process-cache-store "git" cmd 0 "")
+        (should-not (tramp-rpc-magit--process-cache-lookup "git" cmd))
+        (should-not (tramp-rpc-magit--process-cache-lookup
+                     "git" '("rev-parse" "--show-toplevel"))))
+      ;; Read-only config/symbolic-ref/remote/reflog forms remain cacheable.
+      (dolist (cmd '(("config" "user.name")
+                     ("config" "--bool" "--default" "false" "core.bare")
+                     ("config" "--list" "-z")
+                     ("config" "--get" "remote.origin.url")
+                     ("symbolic-ref" "--short" "HEAD")
+                     ("remote")
+                     ("remote" "get-url" "origin")
+                     ("reflog" "--format=%gd" "refs/stash")))
+        (tramp-rpc-magit--process-cache-store "git" cmd 0 "ok\n")
+        (should (equal (tramp-rpc-magit--process-cache-lookup "git" cmd)
+                       '(0 . "ok\n")))))))
+
+(ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
+  "Every git command queued by Magit prefetch passes the read-only allowlist."
+  (let ((entries (tramp-rpc-magit--prefetch-git-commands "/repo")))
+    (seq-doseq (entry entries)
+      (when (equal (alist-get 'cmd entry) "git")
+        (let* ((args (append (alist-get 'args entry) nil))
+               (core-args (tramp-rpc-magit--strip-git-prefix-args args)))
+          (should (tramp-rpc-magit--git-cacheable-args-p core-args)))))))
 
 (ert-deftest tramp-rpc-mock-test-git-process-cache-skips-admission-failures ()
   "Transient parallel admission failures are not stored as git results."
@@ -5045,19 +5114,29 @@ the methods called."
           (should (gethash lstat-key tramp-rpc--file-stat-cache)))
       (tramp-rpc--invalidate-cache-for-path filename))))
 
-(ert-deftest tramp-rpc-mock-test-file-stat-file-error-message-matched ()
-  "`file.stat' treats ELOOP/ENOTDIR file-error messages as missing."
+(ert-deftest tramp-rpc-mock-test-file-stat-structured-enotdir-cached ()
+  "`file.stat' treats structured ENOTDIR and ELOOP errors as missing and caches nil."
   (let* ((filename "/rpc:mockhost:/tmp/file/.editorconfig")
          (vec (tramp-dissect-file-name filename))
          (key (tramp-rpc--file-stat-cache-key vec "/tmp/file/.editorconfig" nil)))
     (unwind-protect
-        (cl-letf (((symbol-function 'tramp-rpc--call)
-                   (lambda (_vec _method _params)
-                     (signal 'file-error
-                             '("RPC" "Not a directory" "/tmp/file/.editorconfig")))))
-          (should-not (tramp-rpc--call-file-stat
-                       vec "/tmp/file/.editorconfig"))
-          (should (gethash key tramp-rpc--file-stat-cache)))
+        (dolist (spec '(("not_a_directory" . 20)
+                        ("symlink_loop" . 40)))
+          (tramp-rpc--invalidate-cache-for-path filename)
+          (cl-letf (((symbol-function 'tramp-rpc--call)
+                     (lambda (_vec _method _params)
+                       (tramp-rpc--signal-rpc-error
+                        "file.stat" (car spec) -32000 (cdr spec)
+                        "/tmp/file/.editorconfig"
+                        `((error_kind . ,(car spec)) (os_errno . ,(cdr spec)))))))
+            ;; Bind `signal-hook-function' as `tramp-file-name-handler' does,
+            ;; so we catch flattening of structured RPC error data.
+            (let ((signal-hook-function #'tramp-signal-hook-function)
+                  (tramp-current-connection (list vec)))
+              (should-not (tramp-rpc--call-file-stat
+                           vec "/tmp/file/.editorconfig")))
+            (should (gethash key tramp-rpc--file-stat-cache))
+            (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
       (tramp-rpc--invalidate-cache-for-path filename))))
 
 (ert-deftest tramp-rpc-mock-test-subtree-invalidation-clears-descendant-caches ()
@@ -5262,6 +5341,141 @@ the methods called."
     (should-not (equal path1 path2))
     (should-not (equal path1 path3))
     (should-not (equal path2 path3))))
+
+(ert-deftest tramp-rpc-mock-test-controlmaster-socket-hidden-proxies ()
+  "Hidden `tramp-default-proxies-alist' routes get distinct socket paths."
+  :tags '(:multi-hop)
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (sudo-vec (tramp-dissect-file-name
+                    "/rpc:user@target|sudo:root@target:/path"))
+         (direct (let ((tramp-default-proxies-alist nil))
+                   (tramp-rpc--controlmaster-socket-path vec)))
+         (via-gw1 (let ((tramp-default-proxies-alist
+                         '(("target" nil "/ssh:gw1:"))))
+                    (tramp-rpc--controlmaster-socket-path vec)))
+         (via-gw2 (let ((tramp-default-proxies-alist
+                         '(("target" nil "/ssh:gw2:"))))
+                    (tramp-rpc--controlmaster-socket-path vec)))
+         (sudo-via-gw1 (let ((tramp-default-proxies-alist
+                              '(("target" "root" "/rpc:user@target:")
+                                ("target" "user" "/ssh:gw1:"))))
+                         (tramp-rpc--controlmaster-socket-path
+                          (make-tramp-file-name
+                           :method "sudo" :user "root"
+                           :host "target" :localname "/path")))))
+    (should-not (equal direct via-gw1))
+    (should-not (equal direct via-gw2))
+    (should-not (equal via-gw1 via-gw2))
+    (should (equal via-gw1 sudo-via-gw1))
+    (should (equal (let ((tramp-default-proxies-alist nil))
+                     (tramp-rpc--controlmaster-socket-path sudo-vec))
+                   direct))))
+
+(ert-deftest tramp-rpc-mock-test-controlmaster-shared-with-direct-ssh-pty ()
+  "A live direct SSH PTY keeps its ControlMaster socket marked shared."
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (tramp-default-proxies-alist
+          '(("target" "root" "/rpc:user@target:")
+            ("target" "user" "/ssh:gw1:")))
+         (rpc-vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (other-vec (tramp-dissect-file-name "/rpc:user@other:/path"))
+         (sudo-vec (make-tramp-file-name
+                    :method "sudo" :user "root"
+                    :host "target" :localname "/path"))
+         (pty (make-process :name "tramp-rpc-test-direct-pty"
+                            :command '("cat")
+                            :connection-type 'pipe
+                            :noquery t))
+         (other-pty (make-process :name "tramp-rpc-test-other-pty"
+                                  :command '("cat")
+                                  :connection-type 'pipe
+                                  :noquery t))
+         (tramp-rpc--connections (make-hash-table :test 'equal))
+         (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+         (tramp-rpc--pid-index (make-hash-table :test 'equal)))
+    (unwind-protect
+        (progn
+          (tramp-rpc--track-managed-process
+           other-pty other-vec nil nil 'direct-ssh-pty)
+          (should-not (tramp-rpc--controlmaster-socket-shared-p sudo-vec))
+          (tramp-rpc--track-managed-process pty rpc-vec nil nil 'direct-ssh-pty)
+          (should (tramp-rpc--controlmaster-socket-shared-p sudo-vec))
+          (delete-process pty)
+          (accept-process-output nil 0.01)
+          (should-not (tramp-rpc--controlmaster-socket-shared-p sudo-vec)))
+      (dolist (proc (list pty other-pty))
+        (when (process-live-p proc)
+          (delete-process proc))))))
+
+(ert-deftest tramp-rpc-mock-test-cleanup-all-reaps-orphan-pty-before-master ()
+  "`tramp-rpc-cleanup-all-connections' retires orphan PTYs before the master."
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (tramp-default-proxies-alist
+          '(("target" "root" "/rpc:user@target:")
+            ("target" "user" "/ssh:gw1:")))
+         (rpc-vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (sudo-vec (make-tramp-file-name
+                    :method "sudo" :user "root"
+                    :host "target" :localname "/path"))
+         (transport (make-process :name "tramp-rpc-test-transport"
+                                  :command '("cat")
+                                  :connection-type 'pipe
+                                  :noquery t))
+         (orphan (make-process :name "tramp-rpc-test-orphan-pty"
+                               :command '("cat")
+                               :connection-type 'pipe
+                               :noquery t))
+         (conn (tramp-rpc--make-connection :process transport :vec sudo-vec))
+         (tramp-rpc--connections (make-hash-table :test 'equal))
+         (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+         (tramp-rpc--pid-index (make-hash-table :test 'equal))
+         (tramp-rpc--watch-leases (make-hash-table :test 'equal))
+         (shared-at-cleanup 'not-called))
+    (unwind-protect
+        (progn
+          ;; Only the sudo connection remains registered; the orphan PTY
+          ;; belonged to a dead RPC connection sharing the same socket.
+          (puthash (tramp-rpc--connection-key sudo-vec) conn
+                   tramp-rpc--connections)
+          (tramp-rpc--track-managed-process
+           orphan rpc-vec nil nil 'direct-ssh-pty)
+          (cl-letf (((symbol-function 'tramp-rpc--cleanup-controlmaster)
+                     (lambda (target-vec)
+                       (setq shared-at-cleanup
+                             (tramp-rpc--controlmaster-socket-shared-p
+                              target-vec))))
+                    ((symbol-function 'tramp-rpc--cleanup-file-notify-for-connection)
+                     #'ignore)
+                    ((symbol-function 'tramp-rpc--clear-direnv-cache)
+                     #'ignore)
+                    ((symbol-function 'tramp-rpc--clear-file-metadata-caches)
+                     #'ignore))
+            (tramp-rpc-cleanup-all-connections))
+          (should-not shared-at-cleanup))
+      (dolist (proc (list transport orphan))
+        (when (process-live-p proc)
+          (delete-process proc))))))
+
+(ert-deftest tramp-rpc-mock-test-controlmaster-socket-single-pass-escape ()
+  "Socket path expands tokens in one pass and matches OpenSSH's controlpath."
+  (let* ((tramp-rpc-controlmaster-path "/tmp/tramp-rpc-%%-%r-%p-%u-%H")
+         (vec (make-tramp-file-name :method "rpc" :user "a%p"
+                                    :host "target" :localname "/path"))
+         (socket (tramp-rpc--controlmaster-socket-path vec))
+         (args (tramp-rpc--build-ssh-args vec :controlmaster 'auto)))
+    (should (equal socket "/tmp/tramp-rpc-%-a%p-22-%u-%H"))
+    (when (executable-find "ssh")
+      (with-temp-buffer
+        ;; `ssh -G' only evaluates the configuration; it never connects.
+        (should (zerop (let ((tramp-rpc-mock-test--network-guard nil))
+                         (apply #'call-process
+                                "ssh" nil t nil
+                                "-G" "-F" "/dev/null"
+                                (cdr args)))))
+        (goto-char (point-min))
+        (should (re-search-forward "^controlpath \\(.+\\)$" nil t))
+        (should (equal (match-string 1) socket))))))
 
 (ert-deftest tramp-rpc-mock-test-deploy-normalize-hops-nil ()
   "Test hop normalization with nil input."
@@ -7472,6 +7686,26 @@ Without one, they name no user, so ssh's configuration applies."
           (delete-process proc))
         (tramp-rpc--remove-connection vec)))))
 
+(ert-deftest tramp-rpc-mock-test-connect-resignals-sudo-auth-error-without-sudo ()
+  "A sudo auth error is not swallowed in normal or never-deploy mode."
+  :tags '(:sudo)
+  (let ((vec (tramp-dissect-file-name "/rpc:alice@server:/"))
+        (tramp-rpc-use-controlmaster nil))
+    (dolist (never-deploy '(nil t))
+      (let ((tramp-rpc-deploy-never-deploy never-deploy))
+        (cl-letf (((symbol-function 'tramp-rpc-deploy-ensure-binary)
+                   (lambda (_vec) "/tmp/tramp-rpc-server"))
+                  ((symbol-function 'tramp-rpc--cleanup-bootstrap-connection)
+                   #'ignore)
+                  ((symbol-function 'tramp-rpc--sudo-read-password)
+                   (lambda (&rest _)
+                     (ert-fail "unexpected sudo password prompt")))
+                  ((symbol-function 'tramp-rpc--start-server-process)
+                   (lambda (&rest _)
+                     (signal 'tramp-rpc-sudo-auth-rejected '("rejected")))))
+          (should-error (tramp-rpc--connect vec)
+                        :type 'tramp-rpc-sudo-auth-rejected))))))
+
 (ert-deftest tramp-rpc-mock-test-start-server-quit-cleans-partial-connection ()
   "Interrupting the readiness probe removes the partial connection."
   (let ((vec (tramp-dissect-file-name "/rpc:mock:/"))
@@ -9580,6 +9814,31 @@ Becoming root needs no password here, but becoming deploy does."
       (tramp-flush-connection-properties first)
       (tramp-flush-connection-properties second))))
 
+(ert-deftest tramp-rpc-mock-test-file-ownership-preserved-p-route-isolated ()
+  "Cached `file-ownership-preserved-p' does not bleed across proxy routes."
+  (let* ((direct-file "/rpc:user@target:/shared")
+         (hopped-file "/ssh:gateway|rpc:user@target:/shared")
+         (direct (tramp-dissect-file-name direct-file))
+         (hopped (tramp-dissect-file-name hopped-file))
+         (tramp-cache-inhibit-cache nil)
+         (remote-file-name-inhibit-cache nil)
+         (stat-calls 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'file-attributes)
+                   (lambda (filename &optional _id-format)
+                     (setq stat-calls (1+ stat-calls))
+                     (let ((uid (if (string-prefix-p "/ssh:" filename) 2000 1000)))
+                       (list nil 1 uid 100 '(0 0) '(0 0) '(0 0) 0 "-rw-r--r--" t 1 1))))
+                  ((symbol-function 'tramp-get-remote-uid)
+                   (lambda (_vec _id-format) 1000))
+                  ((symbol-function 'tramp-get-remote-gid)
+                   (lambda (_vec _id-format) 100)))
+          (should (tramp-rpc-handle-file-ownership-preserved-p direct-file))
+          (should-not (tramp-rpc-handle-file-ownership-preserved-p hopped-file))
+          (should (= stat-calls 2)))
+      (tramp-flush-connection-properties direct)
+      (tramp-flush-connection-properties hopped))))
+
 (ert-deftest tramp-rpc-mock-test-system-info-seeds-route-aware-tramp-properties ()
   "system.info seeds generic TRAMP caches independently for each route."
   (let* ((direct (tramp-dissect-file-name "/rpc:user@target:/"))
@@ -9604,6 +9863,58 @@ Becoming root needs no password here, but becoming deploy does."
                          "/hopped")))
       (tramp-flush-connection-properties direct)
       (tramp-flush-connection-properties hopped))))
+
+(ert-deftest tramp-rpc-mock-test-call-file-stat-ignores-filename-text ()
+  "Stat error classification uses structured RPC data, never filenames or messages."
+  (let* ((vec (tramp-dissect-file-name "/rpc:user@target:/"))
+         (local "/tmp/Not a directory")
+         (key (tramp-rpc--file-stat-cache-key vec local nil))
+         (remote-file-name-inhibit-cache nil))
+    (unwind-protect
+        (progn
+          ;; `permission-denied' is a subtype of `file-error'; filename text
+          ;; must not turn it into a cached nonexistent entry.
+          (dolist (case `((,tramp-rpc-protocol-error-permission-denied
+                           13 ((error_kind . "permission_denied") (os_errno . 13))
+                           permission-denied)
+                          (,tramp-rpc-protocol-error-permission-denied
+                           13 nil permission-denied)
+                          (-32000 16 ((error_kind . "resource_busy") (os_errno . 16))
+                           remote-file-error)))
+            (cl-letf (((symbol-function 'tramp-rpc--call)
+                       (lambda (&rest _)
+                         (tramp-rpc--signal-rpc-error
+                          "file.stat" "Not a directory"
+                          (nth 0 case) (nth 1 case) local (nth 2 case)))))
+              (should-error (tramp-rpc--call-file-stat vec local)
+                            :type (nth 3 case)))
+            (should-not (gethash key tramp-rpc--file-stat-cache)))
+          ;; Batched follow-stats propagates non-ELOOP/ENOTDIR errors too.
+          (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                     (lambda (&rest _)
+                       (list (list :error -32000 :message "busy"
+                                   :data '((error_kind . "resource_busy")
+                                           (os_errno . 16)))
+                             nil))))
+            (should-error (tramp-rpc--batch-follow-stats vec local "/tmp/other")
+                          :type 'remote-file-error))
+          ;; Batched structured ELOOP returns nil and caches the miss.
+          (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                     (lambda (&rest _)
+                       (list (list :error -32000 :message "symlink loop"
+                                   :data '((error_kind . "symlink_loop")
+                                           (os_errno . 40)))
+                             nil))))
+            (let ((signal-hook-function #'tramp-signal-hook-function)
+                  (tramp-current-connection (list vec)))
+              (should-not (car (tramp-rpc--batch-follow-stats
+                                vec local "/tmp/other"))))
+            (should (gethash key tramp-rpc--file-stat-cache))
+            (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
+      (tramp-rpc--invalidate-cache-for-path
+       "/rpc:user@target:/tmp/Not a directory")
+      (tramp-rpc--invalidate-cache-for-path
+       "/rpc:user@target:/tmp/other"))))
 
 (ert-deftest tramp-rpc-mock-test-bounded-magit-caches-prune-expired-and-overflow ()
   "Ancestor, prefetch, and process cache tables remain bounded."
@@ -9699,9 +10010,35 @@ Becoming root needs no password here, but becoming deploy does."
        "/rpc:mock:/source" "/rpc:mock:/dest" t t t t))
     (setq calls (nreverse calls))
     (should (equal (mapcar #'car calls) '("file.copy" "file.chown")))
-    (should (eq (alist-get 'preserve (cdr (car calls))) t))
+    (should (eq (alist-get 'preserve_permissions (cdr (car calls))) t))
+    (should (eq (alist-get 'preserve_times (cdr (car calls))) t))
+    (should-not (assq 'preserve (cdr (car calls))))
     (should (= (alist-get 'uid (cdr (cadr calls))) 42))
     (should (= (alist-get 'gid (cdr (cadr calls))) 84))))
+
+(ert-deftest tramp-rpc-mock-test-copy-file-preserve-flags-independent ()
+  "Same-remote `file.copy' passes keep-time and preserve-permissions separately."
+  (dolist (spec '((t nil nil t :msgpack-false)
+                  (nil nil t :msgpack-false t)
+                  (nil t nil :msgpack-false :msgpack-false)))
+    (let (params)
+      (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                 (lambda (&rest _args)
+                   '(((type . "file") (uid . 42) (gid . 84)) nil)))
+                ((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method call-params)
+                   (when (equal method "file.copy")
+                     (setq params call-params))
+                   t))
+                ((symbol-function 'tramp-flush-file-properties) #'ignore)
+                ((symbol-function 'tramp-flush-directory-properties) #'ignore)
+                ((symbol-function 'tramp-rpc--invalidate-cache-for-path) #'ignore))
+        (tramp-rpc--copy-file-same-remote
+         "/rpc:mock:/source" "/rpc:mock:/dest"
+         t (nth 0 spec) (nth 1 spec) (nth 2 spec)))
+      (should-not (assq 'preserve params))
+      (should (eq (alist-get 'preserve_times params) (nth 3 spec)))
+      (should (eq (alist-get 'preserve_permissions params) (nth 4 spec))))))
 
 (ert-deftest tramp-rpc-mock-test-remote-stderr-command-wrapper-is-argv-safe ()
   "Redirection preserves literal argv, stderr paths and the exit status."

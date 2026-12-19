@@ -199,6 +199,56 @@ async fn cleanup_reports_signal_failure_and_retains_managed_process() {
 }
 
 #[tokio::test]
+async fn push_read_failure_retains_process_when_termination_fails() {
+    let _test_lock = test_process_map_lock().await;
+    for pty in [false, true] {
+        let pid = if pty {
+            let start = start_pty(
+                crate::msgpack_map! { "cmd" => "sleep", "args" => vec![Value::from("30")] },
+            )
+            .await
+            .expect("start pty");
+            start
+                .as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("pid")))
+                .and_then(|(_, v)| v.as_u64())
+                .expect("pty pid") as u32
+        } else {
+            start_pipe_process("sleep 30").await
+        };
+        if let Some(managed) = registry().lock().get_mut(&pid) {
+            managed.delivery = Delivery::Pushing(push::OutputPush::noop());
+        }
+
+        // Use EIO rather than EPERM: on macOS, EPERM from a process-group
+        // signal falls back to signalling the PTY leader directly.
+        set_test_process_group_signal_error(Some(libc::EIO));
+        push::handle_push_read_failure(pid, pty).await;
+        set_test_process_group_signal_error(None);
+
+        let retained = registry()
+            .lock()
+            .get(&pid)
+            .map(|m| matches!(m.delivery, Delivery::Pushing(_)));
+        assert_eq!(retained, Some(true), "pty={pty}");
+
+        let os_pid = registry()
+            .lock()
+            .get(&pid)
+            .map(|m| m.child_pid)
+            .expect("retained child pid");
+        signal_process_group(os_pid, libc::SIGKILL).expect("kill retained child");
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while registry().lock().contains_key(&pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(observed.is_ok(), "exit observer missed exit for pty={pty}");
+    }
+}
+
+#[tokio::test]
 async fn removed_unreaped_pipe_process_is_reaped_in_background() {
     let _test_lock = test_process_map_lock().await;
     let pid = start_pipe_process("sleep 30").await;
