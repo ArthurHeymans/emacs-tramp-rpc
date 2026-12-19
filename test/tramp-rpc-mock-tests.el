@@ -3394,6 +3394,14 @@ registry."
           (should (= 0 (tramp-rpc-handle-process-file
                         "git" nil t nil "add" "foo")))
           (should-not (tramp-rpc-magit--process-cache-lookup
+                       "git" '("rev-parse" "--show-toplevel")))
+          (tramp-rpc-magit--process-cache-store
+           "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+          (let ((process-environment
+                 (cons "GIT_INDEX_FILE=/tmp/other-index" process-environment)))
+            (should (= 0 (tramp-rpc-handle-process-file
+                          "git" nil nil nil "add" "foo"))))
+          (should-not (tramp-rpc-magit--process-cache-lookup
                        "git" '("rev-parse" "--show-toplevel"))))))))
 
 (ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
