@@ -7,7 +7,7 @@
 //! notification is sent to the Emacs client so it can invalidate its caches.
 
 use crate::output::encode_framed;
-use crate::protocol::{Notification, RpcError, RpcPath, from_value};
+use crate::protocol::{Notification, RpcError, RpcPath, parse_params};
 use crate::{WriterHandle, msgpack_map};
 use notify::event::{DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -1723,7 +1723,7 @@ pub async fn handle_add(params: Value) -> HandlerResult {
         true
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let manager = get().ok_or_else(|| RpcError::internal_error("File watcher not available"))?;
 
@@ -1778,7 +1778,7 @@ pub async fn handle_remove(params: Value) -> HandlerResult {
         nofollow: Option<bool>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let manager = get().ok_or_else(|| RpcError::internal_error("File watcher not available"))?;
 

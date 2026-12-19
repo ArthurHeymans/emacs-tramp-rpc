@@ -501,6 +501,24 @@ impl RpcError {
         }
         self
     }
+
+    /// Convert to a MessagePack map with `code`, `message` and optional `data`.
+    pub fn into_value(self) -> Value {
+        let mut fields = vec![
+            (
+                Value::String("code".into()),
+                Value::Integer(self.code.into()),
+            ),
+            (
+                Value::String("message".into()),
+                Value::String(self.message.into()),
+            ),
+        ];
+        if let Some(data) = self.data {
+            fields.push((Value::String("data".into()), data));
+        }
+        Value::Map(fields)
+    }
 }
 
 /// Server-initiated notification (no id, no response expected)
@@ -837,6 +855,12 @@ pub fn exit_fields(status: Option<std::process::ExitStatus>) -> [(Value, Value);
 /// Helper to deserialize from rmpv::Value to a typed struct
 pub fn from_value<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, rmpv::ext::Error> {
     rmpv::ext::from_value(value)
+}
+
+/// Deserialize handler parameters from `rmpv::Value`, mapping schema errors
+/// to `RpcError::invalid_params`.
+pub fn parse_params<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, RpcError> {
+    from_value(value).map_err(|e| RpcError::invalid_params(e.to_string()))
 }
 
 /// Zero-allocation `io::Write` sink that only counts serialized bytes.

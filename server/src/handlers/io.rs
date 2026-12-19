@@ -3,7 +3,7 @@
 //! File I/O operations
 
 use crate::msgpack_map;
-use crate::protocol::{RpcError, RpcPath, from_value};
+use crate::protocol::{RpcError, RpcPath, parse_params};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -39,7 +39,7 @@ pub async fn read(params: Value) -> HandlerResult {
         include_meta: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params
         .length
@@ -250,7 +250,7 @@ pub async fn write(params: Value) -> HandlerResult {
         return_stat: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     enum WriteMode {
         CreateNew { append: bool },
@@ -373,7 +373,7 @@ pub async fn copy(params: Value) -> HandlerResult {
         merge_existing_directories: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let options = CopyOptions {
         preserve_permissions: params.preserve_permissions,
         preserve_times: params.preserve_times,
@@ -788,7 +788,7 @@ pub async fn rename(params: Value) -> HandlerResult {
         overwrite: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let src = params.src.resolve().await?;
     let dest = params.dest.resolve().await?;
@@ -824,7 +824,7 @@ pub async fn delete(params: Value) -> HandlerResult {
         force: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -849,7 +849,7 @@ pub async fn set_modes(params: Value) -> HandlerResult {
         nofollow: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -885,7 +885,7 @@ pub async fn set_times(params: Value) -> HandlerResult {
         nofollow: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -923,7 +923,7 @@ pub async fn make_symlink(params: Value) -> HandlerResult {
         link_path: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let target = params.target.resolve().await?;
     let link_path = params.link_path.resolve().await?;
@@ -960,7 +960,7 @@ pub async fn make_hardlink(params: Value) -> HandlerResult {
         dest: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let src = params.src.resolve().await?;
     let dest = params.dest.resolve().await?;
@@ -984,7 +984,7 @@ pub async fn chown(params: Value) -> HandlerResult {
         gid: i32,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let uid = chown_id(params.uid, "uid")?;

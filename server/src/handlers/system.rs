@@ -4,7 +4,7 @@
 //! handling in the other modules.
 
 use crate::msgpack_map;
-use crate::protocol::{IntoValue, RpcError, RpcPath, from_value};
+use crate::protocol::{IntoValue, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use std::path::Path;
 
@@ -59,7 +59,7 @@ pub(super) async fn system_user_home(params: Value) -> HandlerResult {
         user: String,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let home = super::run_blocking("User home", move || {
         Ok(file::get_user_home_dir(&params.user))
     })
@@ -174,7 +174,7 @@ pub(super) async fn system_statvfs(params: Value) -> HandlerResult {
         path: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     // Both `~user` expansion (passwd lookup) and the statvfs call block;
     // run them off the Tokio workers.

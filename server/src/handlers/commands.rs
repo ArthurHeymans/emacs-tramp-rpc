@@ -7,7 +7,7 @@
 //! - `ancestors.scan`: Scan ancestor directories for marker files
 
 use crate::msgpack_map;
-use crate::protocol::{IntoValue, RpcError, RpcPath, from_value};
+use crate::protocol::{IntoValue, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -97,7 +97,7 @@ pub async fn run_parallel(params: Value) -> HandlerResult {
         DEFAULT_PARALLEL_COMMAND_TIMEOUT_MS
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params.commands.is_empty() {
         return Ok(Value::Map(vec![]));
@@ -232,7 +232,7 @@ pub async fn ancestors_scan(params: Value) -> HandlerResult {
         10
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     super::run_blocking("Ancestors scan", move || {
         let expanded_directory = params.directory.resolve_sync();
@@ -377,7 +377,7 @@ pub async fn highlevel_test_files_in_dir(params: Value) -> HandlerResult {
         names: Vec<String>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     super::run_blocking("Test files in dir", move || {
         let dir = canonical_or_original(&params.directory.resolve_sync());
@@ -407,7 +407,7 @@ pub async fn highlevel_locate_dominating_file_multi(params: Value) -> HandlerRes
         names: Vec<String>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     super::run_blocking("Locate dominating file", move || {
         let path = params.file.resolve_sync();
@@ -443,7 +443,7 @@ pub async fn highlevel_dir_locals_find_file_cache_update(params: Value) -> Handl
         cache_dirs: Vec<RpcPath>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     super::run_blocking("Dir-locals cache update", move || {
         let file_path = params.file.resolve_sync();

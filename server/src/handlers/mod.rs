@@ -12,7 +12,7 @@ pub mod system;
 use crate::msgpack_map;
 use crate::protocol::{
     DispatchOutcome, Method, PostSendAction, Request, Response, RpcError, encoded_msgpack_len,
-    from_value,
+    parse_params,
 };
 use futures::{StreamExt, TryStreamExt};
 use rmpv::Value;
@@ -119,8 +119,7 @@ async fn batch_execute(params: Value) -> HandlerResult {
         params: Value,
     }
 
-    let batch_params: BatchParams =
-        from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let batch_params: BatchParams = parse_params(params)?;
     if batch_params.requests.len() > MAX_BATCH_ENTRIES {
         return Err(RpcError::invalid_params(format!(
             "batch requests cannot exceed {MAX_BATCH_ENTRIES} entries"
@@ -136,24 +135,7 @@ async fn batch_execute(params: Value) -> HandlerResult {
         let routed = route(req.method, req.params).await;
         let result = match routed {
             Ok(value) => msgpack_map! { "result" => value },
-            Err(error) => {
-                let mut error_fields = vec![
-                    (
-                        Value::String("code".into()),
-                        Value::Integer(error.code.into()),
-                    ),
-                    (
-                        Value::String("message".into()),
-                        Value::String(error.message.into()),
-                    ),
-                ];
-                if let Some(data) = error.data {
-                    error_fields.push((Value::String("data".into()), data));
-                }
-                msgpack_map! {
-                    "error" => Value::Map(error_fields)
-                }
-            }
+            Err(error) => msgpack_map! { "error" => error.into_value() },
         };
         Ok::<Value, RpcError>(result)
     }))
@@ -260,6 +242,7 @@ mod tests {
     use super::*;
 
     use crate::msgpack_map;
+    use crate::protocol::from_value;
     use futures::StreamExt;
     use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;

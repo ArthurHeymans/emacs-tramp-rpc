@@ -3,7 +3,7 @@
 //! PTY (pseudo-terminal) process handlers.
 
 use crate::msgpack_map;
-use crate::protocol::{RpcError, RpcPath, from_value};
+use crate::protocol::{RpcError, RpcPath, parse_params};
 use nix::pty::{OpenptyResult, openpty};
 use rmpv::Value;
 use rustix::process::{
@@ -332,7 +332,7 @@ pub(crate) async fn start_pty_outcome(params: Value) -> Result<(Value, u32), Rpc
         80
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let start_params = PtyStartParams {
         cmd: params.cmd.clone(),
@@ -405,7 +405,7 @@ pub async fn resize_pty(params: Value) -> HandlerResult {
         cols: u16,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let lifecycle = {
         let processes = registry().lock();
@@ -469,7 +469,7 @@ pub async fn read_pty(params: Value) -> HandlerResult {
         65536
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params.max_bytes == 0 || params.max_bytes > MAX_PROCESS_READ_BYTES {
         return Err(RpcError::invalid_params(format!(
@@ -733,7 +733,7 @@ pub async fn write_pty(params: Value) -> HandlerResult {
         data: Vec<u8>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     // Data is already binary, no decoding needed!
     let data = params.data;
@@ -1044,7 +1044,7 @@ pub async fn kill_pty(params: Value) -> HandlerResult {
         SignalCode::Number(libc::SIGTERM)
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let signal = params.signal.resolve()?;
     if let Some(group) = params.group {
         let skip_leader = match group.as_str() {
@@ -1137,7 +1137,7 @@ pub async fn close_pty(params: Value) -> HandlerResult {
         pid: u32,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let claim = {
         let mut processes = registry().lock();
         match processes.get_mut(&params.pid) {

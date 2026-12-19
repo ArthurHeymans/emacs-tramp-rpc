@@ -9,7 +9,7 @@
 //! - Single-pass batch NSS resolution for distinct uid/gids
 //! - Synchronous blocking task to avoid per-entry async overhead
 
-use crate::protocol::{DirEntry, FileAttributes, FileType, RpcError, RpcPath, from_value};
+use crate::protocol::{DirEntry, FileAttributes, FileType, RpcPath, parse_params};
 use rmpv::Value;
 use rustix::fs::{AtFlags, Dir, FileType as RustixFileType, Mode, OFlags, Stat};
 use serde::Deserialize;
@@ -143,7 +143,7 @@ pub async fn list(params: Value) -> HandlerResult {
         true
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -346,7 +346,7 @@ pub async fn create(params: Value) -> HandlerResult {
         0o755
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
     let parents = params.parents;
@@ -394,7 +394,7 @@ pub async fn remove(params: Value) -> HandlerResult {
         recursive: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();

@@ -4,7 +4,7 @@
 //! asynchronous `process.start`/`read`/`write`/`kill` family.
 
 use crate::msgpack_map;
-use crate::protocol::{ProcessResult, RpcError, RpcPath, from_value};
+use crate::protocol::{ProcessResult, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use rustix::io::fcntl_dupfd_cloexec;
 #[cfg(target_vendor = "apple")]
@@ -420,7 +420,7 @@ pub(super) async fn run_with_output_limit(params: Value, output_limit: usize) ->
         merge_stderr: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let env = params.env.map(Arc::new);
     let spec = ChildSpec {
         cmd: params.cmd,
@@ -474,7 +474,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
         clear_env: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let cwd = expand_cwd(params.cwd.as_ref())
         .await
@@ -561,7 +561,7 @@ pub async fn write(params: Value) -> HandlerResult {
         data: Vec<u8>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let data = params.data;
 
@@ -625,7 +625,7 @@ pub async fn read(params: Value) -> HandlerResult {
         65536
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params.max_bytes == 0 || params.max_bytes > MAX_PROCESS_READ_BYTES {
         return Err(RpcError::invalid_params(format!(
@@ -899,7 +899,7 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
         pid: u32,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let stdin = {
         let processes = registry().lock();
@@ -1072,7 +1072,7 @@ pub async fn kill(params: Value) -> HandlerResult {
         SignalCode::Number(libc::SIGTERM)
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let termination = Termination::forward(params.signal.resolve()?);
     // Only SIGKILL takes the process over.  A surviving signal leaves the
     // output push in charge, so its failure has nothing to hand back.
@@ -1123,7 +1123,7 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
         signal: SignalCode,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     if params.pid == 0 {
         return Err(RpcError::invalid_params("PID must be greater than zero"));
     }
