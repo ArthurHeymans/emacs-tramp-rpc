@@ -844,36 +844,45 @@ Called when sudo explicitly rejects a password so the next attempt prompts
 for a fresh password instead of silently reusing the rejected one."
   (tramp-clear-passwd vec))
 
+(defun tramp-rpc--ssh-controlpath-option (socket-path)
+  "Format OpenSSH's ControlPath option for literal filesystem SOCKET-PATH.
+Doubles `%' so OpenSSH never expands tokens left inside usernames or
+unrecognized template sequences away from the path Emacs probes."
+  (format "ControlPath=%s"
+          (replace-regexp-in-string "%" "%%" socket-path t t)))
+
 (defun tramp-rpc--controlmaster-socket-path (vec)
   "Return the ControlMaster socket path for VEC.
-Expands SSH escape sequences in `tramp-rpc-controlmaster-path'.
-For sudo-via-RPC paths, uses the SSH user and excludes the sudo
-hop so the socket is shared with the normal rpc connection."
+Expands SSH escape sequences in `tramp-rpc-controlmaster-path' in a single
+pass.  Includes resolved hidden proxy hops and, for sudo-via-RPC paths,
+uses the SSH user and excludes the sudo hop so the socket is shared with
+the normal rpc connection."
   (let* ((route (tramp-rpc--analyze-route vec))
-         (sudo-hop (tramp-rpc-route-sudo-hop route))
          (host (tramp-rpc-route-host route))
          ;; Only a socket key: an unnamed user stands for the local login
          ;; name, as for plain rpc paths, so both share one socket.
          (user (or (tramp-rpc-route-ssh-user route) (user-login-name)))
          (port (or (tramp-rpc-route-ssh-port route) "22"))
-         ;; For sudo, use only proxy hops (exclude the same-host sudo hop)
-         (hop (if sudo-hop
-                  (tramp-rpc-route-proxy-hop-string route)
-                (tramp-file-name-hop vec)))
-         (path tramp-rpc-controlmaster-path))
-    ;; Expand common SSH escape sequences
-    ;; %h = host, %r = remote user, %p = port
-    ;; %C = hash of %l%h%p%r (we approximate this)
-    (setq path (replace-regexp-in-string "%h" host path t t))
-    (setq path (replace-regexp-in-string "%r" user path t t))
-    (setq path (replace-regexp-in-string "%p" port path t t))
-    ;; For %C, use a simple hash approximation
-    ;; Include the hop chain so different multi-hop routes get different sockets
-    (setq path (replace-regexp-in-string
-                "%C"
-                (md5 (format "%s%s%s%s%s" (system-name) host port user
-                             (or hop "")))
-                path t t))
+         ;; Use resolved proxy hops so hidden `tramp-default-proxies-alist'
+         ;; routes do not collide while sudo shares its underlying rpc socket.
+         (hop (tramp-rpc-route-proxy-hop-string route))
+         (hash nil)
+         (path (let ((case-fold-search nil))
+                 (replace-regexp-in-string
+                  "%[%hrpC]"
+                  (lambda (match)
+                    (pcase match
+                      ("%%" "%")
+                      ("%h" host)
+                      ("%r" user)
+                      ("%p" port)
+                      ("%C" (or hash
+                                (setq hash
+                                      (md5 (format "%s%s%s%s%s"
+                                                   (system-name) host port user
+                                                   (or hop ""))))))
+                      (_ match)))
+                  tramp-rpc-controlmaster-path t t))))
     (expand-file-name path)))
 
 (defun tramp-rpc--ssh-identity-args (user port proxyjump)
@@ -916,7 +925,7 @@ REMOTE-COMMAND is a list of remote command tokens appended after the host."
        (list "-o" (if (eq controlmaster 'master)
                       "ControlMaster=yes"
                     "ControlMaster=auto")
-             "-o" (format "ControlPath=%s" socket-path)
+             "-o" (tramp-rpc--ssh-controlpath-option socket-path)
              "-o" (format "ControlPersist=%s"
                           tramp-rpc-controlmaster-persist)))
      ;; User `tramp-rpc-ssh-options' come before `tramp-rpc--default-ssh-options'
@@ -962,7 +971,7 @@ configuration."
          (zerop (apply #'call-process "ssh" nil nil nil
                        (append
                         (tramp-rpc--ssh-identity-args user port proxyjump)
-                        (list "-o" (format "ControlPath=%s" socket-path)
+                        (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
                               "-O" "check"
                               host)))))))
 
@@ -1488,7 +1497,7 @@ receive `ssh -O exit', which would disconnect that other session."
             (apply #'call-process "ssh" nil nil nil
                    (append
                     (tramp-rpc--ssh-identity-args user port proxyjump)
-                    (list "-o" (format "ControlPath=%s" socket-path)
+                    (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
                           "-O" "exit" host)))
           (file-error
            (tramp-rpc--debug "ControlMaster cleanup failed: %s"

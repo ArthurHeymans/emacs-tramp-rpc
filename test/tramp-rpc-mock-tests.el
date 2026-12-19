@@ -5263,6 +5263,56 @@ the methods called."
     (should-not (equal path1 path3))
     (should-not (equal path2 path3))))
 
+(ert-deftest tramp-rpc-mock-test-controlmaster-socket-hidden-proxies ()
+  "Hidden `tramp-default-proxies-alist' routes get distinct socket paths."
+  :tags '(:multi-hop)
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (sudo-vec (tramp-dissect-file-name
+                    "/rpc:user@target|sudo:root@target:/path"))
+         (direct (let ((tramp-default-proxies-alist nil))
+                   (tramp-rpc--controlmaster-socket-path vec)))
+         (via-gw1 (let ((tramp-default-proxies-alist
+                         '(("target" nil "/ssh:gw1:"))))
+                    (tramp-rpc--controlmaster-socket-path vec)))
+         (via-gw2 (let ((tramp-default-proxies-alist
+                         '(("target" nil "/ssh:gw2:"))))
+                    (tramp-rpc--controlmaster-socket-path vec)))
+         (sudo-via-gw1 (let ((tramp-default-proxies-alist
+                              '(("target" "root" "/rpc:user@target:")
+                                ("target" "user" "/ssh:gw1:"))))
+                         (tramp-rpc--controlmaster-socket-path
+                          (make-tramp-file-name
+                           :method "sudo" :user "root"
+                           :host "target" :localname "/path")))))
+    (should-not (equal direct via-gw1))
+    (should-not (equal direct via-gw2))
+    (should-not (equal via-gw1 via-gw2))
+    (should (equal via-gw1 sudo-via-gw1))
+    (should (equal (let ((tramp-default-proxies-alist nil))
+                     (tramp-rpc--controlmaster-socket-path sudo-vec))
+                   direct))))
+
+(ert-deftest tramp-rpc-mock-test-controlmaster-socket-single-pass-escape ()
+  "Socket path expands tokens in one pass and matches OpenSSH's controlpath."
+  (let* ((tramp-rpc-controlmaster-path "/tmp/tramp-rpc-%%-%r-%p-%u-%H")
+         (vec (make-tramp-file-name :method "rpc" :user "a%p"
+                                    :host "target" :localname "/path"))
+         (socket (tramp-rpc--controlmaster-socket-path vec))
+         (args (tramp-rpc--build-ssh-args vec :controlmaster 'auto)))
+    (should (equal socket "/tmp/tramp-rpc-%-a%p-22-%u-%H"))
+    (when (executable-find "ssh")
+      (with-temp-buffer
+        ;; `ssh -G' only evaluates the configuration; it never connects.
+        (should (zerop (let ((tramp-rpc-mock-test--network-guard nil))
+                         (apply #'call-process
+                                "ssh" nil t nil
+                                "-G" "-F" "/dev/null"
+                                (cdr args)))))
+        (goto-char (point-min))
+        (should (re-search-forward "^controlpath \\(.+\\)$" nil t))
+        (should (equal (match-string 1) socket))))))
+
 (ert-deftest tramp-rpc-mock-test-deploy-normalize-hops-nil ()
   "Test hop normalization with nil input."
   :tags '(:multi-hop)
