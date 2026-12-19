@@ -351,9 +351,6 @@ pub async fn copy(params: Value) -> HandlerResult {
     struct Params {
         src: RpcPath,
         dest: RpcPath,
-        /// Public protocol alias for preserving both permissions and timestamps.
-        #[serde(default)]
-        preserve: bool,
         /// Preserve permission bits without forcing timestamp preservation.
         #[serde(default)]
         preserve_permissions: bool,
@@ -378,8 +375,8 @@ pub async fn copy(params: Value) -> HandlerResult {
 
     let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let options = CopyOptions {
-        preserve_permissions: params.preserve || params.preserve_permissions,
-        preserve_times: params.preserve || params.preserve_times,
+        preserve_permissions: params.preserve_permissions,
+        preserve_times: params.preserve_times,
         overwrite: params.overwrite,
         merge_existing_directories: params.merge_existing_directories,
     };
