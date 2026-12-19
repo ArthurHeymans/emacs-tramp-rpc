@@ -3373,7 +3373,16 @@ registry."
                      ("reflog" "--format=%gd" "refs/stash")))
         (tramp-rpc-magit--process-cache-store "git" cmd 0 "ok\n")
         (should (equal (tramp-rpc-magit--process-cache-lookup "git" cmd)
-                       '(0 . "ok\n")))))))
+                       '(0 . "ok\n"))))
+      ;; Mutators with non-cacheable destinations (e.g. `magit-call-git')
+      ;; still clear the active status memo.
+      (tramp-rpc-magit--process-cache-store
+       "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+      (tramp-rpc-magit--process-file-after-run
+       (tramp-dissect-file-name "/ssh:mock:/repo/")
+       "/ssh:mock:/repo/" "git" '("add" "foo") nil nil 0 "")
+      (should-not (tramp-rpc-magit--process-cache-lookup
+                   "git" '("rev-parse" "--show-toplevel"))))))
 
 (ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
   "Every git command queued by Magit prefetch passes the read-only allowlist."
