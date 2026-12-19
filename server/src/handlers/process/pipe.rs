@@ -546,7 +546,8 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
 }
 
 /// Start an async process
-pub async fn start(params: Value) -> HandlerResult {
+#[cfg(test)]
+pub(crate) async fn start(params: Value) -> HandlerResult {
     start_outcome(params).await.map(|(value, _)| value)
 }
 

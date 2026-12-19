@@ -14,10 +14,12 @@ mod termination;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use pipe::start;
 pub(crate) use pipe::{ChildError, ChildSpec, run_child, start_outcome};
-pub use pipe::{close_stdin, kill, run, signal_pid, start, write};
+pub use pipe::{close_stdin, kill, run, signal_pid, write};
 pub(crate) use pty::start_pty_outcome;
-pub use pty::{close_pty, kill_pty, resize_pty, start_pty, write_pty};
+pub use pty::{close_pty, kill_pty, resize_pty, write_pty};
 pub use push::{init_notification_writer, start_output_push};
 
 use crate::protocol::RpcError;

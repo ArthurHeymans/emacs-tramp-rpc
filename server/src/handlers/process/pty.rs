@@ -391,7 +391,8 @@ pub(crate) async fn start_pty_outcome(params: Value) -> Result<(Value, u32), Rpc
 }
 
 /// Start a process with a PTY (pseudo-terminal).
-pub async fn start_pty(params: Value) -> HandlerResult {
+#[cfg(test)]
+pub(crate) async fn start_pty(params: Value) -> HandlerResult {
     start_pty_outcome(params).await.map(|(value, _)| value)
 }
 
