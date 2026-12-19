@@ -3096,23 +3096,26 @@ Check if file ownership would be preserved when creating FILENAME.
 If GROUP is non-nil, also check that group would be preserved.
 Uses cached `file-attributes' and connection-cached remote uid/gid,
 so this typically requires no RPC calls."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
-    (with-tramp-file-property
-        v localname
-        (format "file-ownership-preserved-p%s" (if group "-group" ""))
-      (let ((attributes (file-attributes filename 'integer)))
-        ;; Return t if the file doesn't exist, since it's true that no
-        ;; information would be lost by an (attempted) delete and create.
-        (or (null attributes)
-            (and
-             (= (file-attribute-user-id attributes)
-                (tramp-get-remote-uid v 'integer))
-             (or (not group)
-                 ;; On BSD-derived systems files always inherit the
-                 ;; parent directory's group, so skip the group-gid test.
-                 (tramp-check-remote-uname v tramp-bsd-unames)
-                 (= (file-attribute-group-id attributes)
-                    (tramp-get-remote-gid v 'integer)))))))))
+  (let ((expanded (tramp-rpc--expand-preserving-hops filename)))
+    (with-parsed-tramp-file-name expanded nil
+      (with-tramp-file-property
+          v localname
+          (tramp-rpc--file-property-key
+           v localname
+           (format "file-ownership-preserved-p%s" (if group "-group" "")))
+        (let ((attributes (file-attributes expanded 'integer)))
+          ;; Return t if the file doesn't exist, since it's true that no
+          ;; information would be lost by an (attempted) delete and create.
+          (or (null attributes)
+              (and
+               (= (file-attribute-user-id attributes)
+                  (tramp-get-remote-uid v 'integer))
+               (or (not group)
+                   ;; On BSD-derived systems files always inherit the
+                   ;; parent directory's group, so skip the group-gid test.
+                   (tramp-check-remote-uname v tramp-bsd-unames)
+                   (= (file-attribute-group-id attributes)
+                      (tramp-get-remote-gid v 'integer))))))))))
 
 (defun tramp-rpc-handle-expand-file-name (name &optional dir)
   "Like `expand-file-name' for TRAMP-RPC files.

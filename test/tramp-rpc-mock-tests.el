@@ -9580,6 +9580,31 @@ Becoming root needs no password here, but becoming deploy does."
       (tramp-flush-connection-properties first)
       (tramp-flush-connection-properties second))))
 
+(ert-deftest tramp-rpc-mock-test-file-ownership-preserved-p-route-isolated ()
+  "Cached `file-ownership-preserved-p' does not bleed across proxy routes."
+  (let* ((direct-file "/rpc:user@target:/shared")
+         (hopped-file "/ssh:gateway|rpc:user@target:/shared")
+         (direct (tramp-dissect-file-name direct-file))
+         (hopped (tramp-dissect-file-name hopped-file))
+         (tramp-cache-inhibit-cache nil)
+         (remote-file-name-inhibit-cache nil)
+         (stat-calls 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'file-attributes)
+                   (lambda (filename &optional _id-format)
+                     (setq stat-calls (1+ stat-calls))
+                     (let ((uid (if (string-prefix-p "/ssh:" filename) 2000 1000)))
+                       (list nil 1 uid 100 '(0 0) '(0 0) '(0 0) 0 "-rw-r--r--" t 1 1))))
+                  ((symbol-function 'tramp-get-remote-uid)
+                   (lambda (_vec _id-format) 1000))
+                  ((symbol-function 'tramp-get-remote-gid)
+                   (lambda (_vec _id-format) 100)))
+          (should (tramp-rpc-handle-file-ownership-preserved-p direct-file))
+          (should-not (tramp-rpc-handle-file-ownership-preserved-p hopped-file))
+          (should (= stat-calls 2)))
+      (tramp-flush-connection-properties direct)
+      (tramp-flush-connection-properties hopped))))
+
 (ert-deftest tramp-rpc-mock-test-system-info-seeds-route-aware-tramp-properties ()
   "system.info seeds generic TRAMP caches independently for each route."
   (let* ((direct (tramp-dissect-file-name "/rpc:user@target:/"))
