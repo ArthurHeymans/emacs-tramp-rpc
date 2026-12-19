@@ -188,10 +188,15 @@ pub async fn run_parallel(params: Value) -> HandlerResult {
     }))
     .await;
 
-    Ok(Value::Map(
+    Ok(Value::Array(
         results
             .into_iter()
-            .map(|(key, value)| (Value::String(key.into()), value))
+            .map(|(key, result)| {
+                msgpack_map! {
+                    "key" => key,
+                    "result" => result
+                }
+            })
             .collect(),
     ))
 }

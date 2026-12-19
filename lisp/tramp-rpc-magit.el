@@ -61,7 +61,7 @@
 ;; Prefetch batches common status queries with commands.run_parallel;
 ;; a second phase handles refs and gitdirs discovered by the first batch.
 ;; The server runs Tokio-managed child processes and returns
-;; {key: {exit_code, stdout, stderr}}.  The process-file cache keeps
+;; [{key, result: {exit_code, stdout, stderr, ...}}].  The process-file cache keeps
 ;; (exit-code . stdout) for callers that discard stderr.  Commands needing
 ;; diagnostics or ordered merged output bypass that cache.
 
@@ -482,10 +482,8 @@ VEC is the TRAMP connection vector."
                     (or (tramp-rpc-magit--valid-process-cache key vec)
                         (make-hash-table :test 'equal)))))
       (dolist (entry results)
-        (let* ((cmd-key (if (symbolp (car entry))
-                            (symbol-name (car entry))
-                          (car entry)))
-               (data (cdr entry))
+        (let* ((cmd-key (alist-get 'key entry))
+               (data (alist-get 'result entry))
                (exit-code (alist-get 'exit_code data)))
           ;; Never cache timed-out, rejected, or failed-to-run commands as
           ;; real git results for the whole TTL.
@@ -1080,7 +1078,8 @@ cache.  Also fetch ancestor markers."
                (results (tramp-rpc-magit--run-parallel
                          v directory commands)))
           (when results
-            ;; Each result entry is (key . {exit_code, stdout, stderr}).  Git
+            ;; Each result entry is an alist with `key' and `result' fields,
+            ;; where `result' holds {exit_code, stdout, stderr, ...}.  Git
             ;; command results are stored as (exit-code . decoded-stdout), while
             ;; state file checks (key starts with "state_file:") populate the
             ;; file-exists cache.

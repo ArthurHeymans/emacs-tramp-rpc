@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// Client/server contract revision, independent of release and framing versions.
 /// Bump together with `tramp-rpc-protocol-revision` for incompatible RPC changes.
-pub const PROTOCOL_REVISION: u64 = 4;
+pub const PROTOCOL_REVISION: u64 = 5;
 
 /// Default empty params (nil/null)
 fn default_params() -> Value {

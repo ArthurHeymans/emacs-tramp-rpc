@@ -3383,13 +3383,40 @@ registry."
   "Transient parallel admission failures are not stored as git results."
   (tramp-rpc-mock-test--with-git-process-cache
     (let* ((cmd-key (tramp-rpc-magit--process-cache-key "status"))
-           (results `((,cmd-key . ((exit_code . -1)
-                                   (stdout . "")
-                                   (stderr . "Parallel child admission timed out")
-                                   (not_admitted . t))))))
+           (results `(((key . ,cmd-key)
+                       (result . ((exit_code . -1)
+                                  (stdout . "")
+                                  (stderr . "Parallel child admission timed out")
+                                  (not_admitted . t)))))))
       (tramp-rpc-magit--store-command-results
        vec default-directory results)
       (should-not (gethash cmd-key cache)))))
+
+(ert-deftest tramp-rpc-mock-test-run-parallel-decode-does-not-intern-keys ()
+  "Decoding and storing `commands.run_parallel' results does not intern keys."
+  (tramp-rpc-mock-test--with-git-process-cache
+    (let* ((remote-path (format "/tmp/uninterned-%s" (random 1000000000)))
+           (unique-key (concat "state_file:" remote-path))
+           (tramp-rpc--file-exists-cache (make-hash-table :test 'equal))
+           (encoded (msgpack-encode
+                     `((id . 1)
+                       (result . [((key . ,unique-key)
+                                   (result . ((exit_code . 0)
+                                              (stdout . ""))))])))))
+      (should-not (intern-soft unique-key))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert encoded)
+        (let* ((decoded (tramp-rpc-protocol-decode-response
+                         (current-buffer) (point-min) (point-max)))
+               (entries (plist-get decoded :result)))
+          (tramp-rpc-magit--store-command-results vec default-directory entries)
+          (should (eq (tramp-rpc--cache-get
+                       tramp-rpc--file-exists-cache
+                       (tramp-rpc--file-cache-key
+                        vec (tramp-rpc-magit--remote-path vec remote-path)))
+                      t))))
+      (should-not (intern-soft unique-key)))))
 
 (ert-deftest tramp-rpc-mock-test-git-process-cache-requires-opt-in ()
   "Prefetched git output is ignored outside Magit's cache window."
@@ -8768,7 +8795,7 @@ discard it for being unreadable."
                  (should (equal actual-vec vec))
                  (should (equal method "commands.run_parallel"))
                  (setq captured params)
-                 '((command . ((exit_code . 0)))))))
+                 '(((key . "command") (result . ((exit_code . 0))))))))
       (tramp-rpc-magit--run-parallel
        vec directory
        [( (key . "command") (cmd . "git") (args . ["status"]))])
@@ -11328,7 +11355,8 @@ connection deploys it, so the caller must ensure the binary and retry."
     ;; Seed state_file and truename under hidden proxy hop-a.
     (tramp-rpc-magit--store-command-results
      vec-proxy hopless-dir
-     '(("state_file:/repo/.git/MERGE_HEAD" . ((exit_code . 0)))) t)
+     '(((key . "state_file:/repo/.git/MERGE_HEAD")
+        (result . ((exit_code . 0))))) t)
     (tramp-rpc-magit--cache-file-truename vec-proxy "/repo/a" '((path . "/proxy-a/a")))
     ;; Seed file-in-directory-p truename under hidden proxy hop-a.
     (cl-letf (((symbol-function 'tramp-rpc--call-batch)
