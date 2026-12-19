@@ -3131,7 +3131,12 @@ registry."
             (tramp-rpc-mock-test--reset-state))
           (should-not (process-live-p descriptor))
           (should-not (gethash descriptor file-notify-descriptors))
-          (should (equal stopped `((,descriptor stopped "/rpc:mock:/tmp/")))))
+          (should (= (length stopped) 1))
+          (should (eq (nth 0 (car stopped)) descriptor))
+          (should (eq (nth 1 (car stopped)) 'stopped))
+          ;; Emacs 32 strips the trailing slash when delivering `stopped'.
+          (should (equal (directory-file-name (nth 2 (car stopped)))
+                         "/rpc:mock:/tmp")))
       (tramp-rpc--delete-file-notify-descriptor-process descriptor))))
 
 (ert-deftest tramp-rpc-mock-test-guarded-run-rejects-empty-and-skipped-selections ()
@@ -4412,8 +4417,12 @@ the methods called."
           (should-not (gethash descriptor file-notify-descriptors))
           (should-not (tramp-rpc-handle-file-notify-valid-p descriptor))
           (should-not (process-live-p descriptor))
-          (should (equal stopped-events
-                         `((,descriptor stopped "/rpc:mock:/tmp/"))))
+          (should (= (length stopped-events) 1))
+          (should (eq (nth 0 (car stopped-events)) descriptor))
+          (should (eq (nth 1 (car stopped-events)) 'stopped))
+          ;; Emacs 32 strips the trailing slash when delivering `stopped'.
+          (should (equal (directory-file-name (nth 2 (car stopped-events)))
+                         "/rpc:mock:/tmp"))
           (should-not other-stopped-events)
           (should (gethash other-descriptor tramp-rpc--file-notify-descriptors))
           (should (gethash other-key tramp-rpc--watch-leases))

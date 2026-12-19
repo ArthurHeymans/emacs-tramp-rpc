@@ -595,6 +595,9 @@ Request frames are collected in SENT, oldest first."
                  (progn
                    (tramp-rpc--send-request-frame
                     connection vec "request" "interrupted write\n")
+                   ;; Ensure a deferred quit fires inside this condition-case
+                   ;; even when bytecode does not poll `quit-flag' on return.
+                   (when quit-flag (signal 'quit nil))
                    nil)
                (quit 'quit))
              'quit)))
