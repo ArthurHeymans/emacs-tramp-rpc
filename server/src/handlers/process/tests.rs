@@ -1659,7 +1659,7 @@ async fn pty_foreground_unless_leader_skips_idle_shell() {
             "import signal,time; signal.signal(signal.SIGINT,lambda *_: print('interrupted')); print('ready'); time.sleep(30)".into()]),
     }).await.unwrap();
     let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
-    let ready = pty_output_until(pid, b"ready").await;
+    let ready = pty_output_until(pid, b"ready\n").await;
     kill_pty(crate::msgpack_map! {
         "pid" => pid, "signal" => libc::SIGINT, "group" => "foreground_unless_leader",
     })
