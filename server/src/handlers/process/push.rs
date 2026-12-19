@@ -31,6 +31,17 @@ pub(super) struct OutputPush {
     pub(super) task: JoinHandle<()>,
 }
 
+#[cfg(test)]
+impl OutputPush {
+    pub(super) fn noop() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            wake: Arc::new(Notify::new()),
+            task: tokio::spawn(async {}),
+        }
+    }
+}
+
 pub(super) async fn stop_output_push(push: OutputPush) {
     push.stop.store(true, Ordering::Release);
     push.wake.notify_one();
@@ -75,6 +86,34 @@ async fn wait_for_idle_push(stop: &AtomicBool, wake: &Notify) -> bool {
     }
 }
 
+pub(super) async fn handle_push_read_failure(pid: u32, pty: bool) {
+    // The client treats the exit as final, so the child must not outlive it.
+    let shared = registry()
+        .lock()
+        .get(&pid)
+        .map(|managed| Arc::clone(&managed.shared_exit_status));
+    let terminated = if pty {
+        terminate_pty_process(pid, Termination::Close).await
+    } else {
+        terminate_pipe_process(pid, Termination::Kill).await
+    };
+    if terminated.is_err() {
+        // Only suppress process.exit when the entry is still registered so a
+        // later kill or connection teardown can retry.  PTY Close removes the
+        // entry before returning a post-SIGKILL reap error, in which case the
+        // client still needs the terminal exit notification.
+        if let Some(managed) = registry().lock().get_mut(&pid) {
+            if matches!(managed.delivery, Delivery::Pushing(_)) {
+                managed.delivery = Delivery::Idle;
+            }
+            return;
+        }
+    }
+    registry().lock().remove(&pid);
+    let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
+    send_exit_notification(pid, status).await;
+}
+
 fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHandle<()> {
     // Reuse read scratch buffers across iterations to avoid allocating
     // 2 * 64 KiB on every idle read cycle, and pass `wake` so stop returns
@@ -93,16 +132,7 @@ fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHa
             )
             .await
             else {
-                // The client treats the exit as final, so the child must not
-                // outlive it.
-                let shared = registry()
-                    .lock()
-                    .get(&pid)
-                    .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pipe_process(pid, Termination::Kill).await;
-                registry().lock().remove(&pid);
-                let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
-                send_exit_notification(pid, status).await;
+                handle_push_read_failure(pid, false).await;
                 break;
             };
 
@@ -152,16 +182,7 @@ fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHan
 
         while !stop.load(Ordering::Acquire) {
             let Ok(result) = read_pty_into(pid, &mut buf).await else {
-                // The client treats the exit as final, so the child must not
-                // outlive it.
-                let shared = registry()
-                    .lock()
-                    .get(&pid)
-                    .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pty_process(pid, Termination::Close).await;
-                registry().lock().remove(&pid);
-                let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
-                send_exit_notification(pid, status).await;
+                handle_push_read_failure(pid, true).await;
                 break;
             };
             if result.pending {
