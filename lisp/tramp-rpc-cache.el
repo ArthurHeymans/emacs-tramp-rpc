@@ -1164,15 +1164,28 @@ When VEC is nil, remove all matching leases."
                  (mapconcat #'identity watches "\n"))
       (message "No directories being watched."))))
 
-;; Keep the caches and watches consistent with transport generations, and
-;; receive server notifications.  These internal callbacks are required when
-;; this module is loaded standalone; they do not enable editor integrations.
+(defun tramp-rpc-cache-unload-function ()
+  "Unload function for tramp-rpc-cache.
+Removes internal transport hook callbacks."
+  (remove-hook 'tramp-rpc-connection-invalidate-functions
+               #'tramp-rpc--clear-file-caches-for-connection)
+  (remove-hook 'tramp-rpc-transport-cleanup-functions
+               #'tramp-rpc--cleanup-watches-for-connection)
+  (remove-hook 'tramp-rpc-notification-functions
+               #'tramp-rpc--handle-notification)
+  ;; Return nil to allow normal unload to proceed
+  nil)
+
+;; Register callbacks on package-internal hooks defined in tramp-rpc-transport
+;; so caches and watches stay consistent with transport generations and server
+;; notifications without circular requires.  Use depth 90 to run late; these
+;; hooks are global.
 (add-hook 'tramp-rpc-connection-invalidate-functions
-          #'tramp-rpc--clear-file-caches-for-connection t)
+          #'tramp-rpc--clear-file-caches-for-connection 90)
 (add-hook 'tramp-rpc-transport-cleanup-functions
-          #'tramp-rpc--cleanup-watches-for-connection t)
+          #'tramp-rpc--cleanup-watches-for-connection 90)
 (add-hook 'tramp-rpc-notification-functions
-          #'tramp-rpc--handle-notification t)
+          #'tramp-rpc--handle-notification 90)
 
 (provide 'tramp-rpc-cache)
 ;;; tramp-rpc-cache.el ends here

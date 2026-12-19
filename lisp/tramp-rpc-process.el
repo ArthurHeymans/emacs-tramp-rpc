@@ -1793,7 +1793,13 @@ transport loss; explicit disconnect and global cleanup still remove them."
 
 (defun tramp-rpc-process-unload-function ()
   "Unload function for tramp-rpc-process.
-Cleans up managed pipe and PTY processes."
+Removes internal transport hook callbacks and cleans up managed processes."
+  (remove-hook 'tramp-rpc-transport-terminate-functions
+               #'tramp-rpc--terminate-managed-processes)
+  (remove-hook 'tramp-rpc-transport-cleanup-functions
+               #'tramp-rpc--cleanup-managed-processes)
+  (remove-hook 'tramp-rpc-notification-functions
+               #'tramp-rpc--handle-process-notification)
   (remove-hook 'tramp-rpc-controlmaster-shared-functions
                #'tramp-rpc--controlmaster-direct-ssh-shared-p)
   (tramp-rpc--cleanup-managed-processes)
@@ -1849,18 +1855,19 @@ processes that are already gone."
         (push (cl-list* process pid method params)
               tramp-rpc--early-process-notifications))))))
 
-;; Relay teardown runs from the transport's generation cleanup: remote
-;; children are signalled while the transport is still live, local relays
-;; are removed once it is dead.  Register these internal callbacks even when
-;; this module is loaded standalone, so relays cannot outlive the transport.
+;; Register callbacks on package-internal hooks defined in tramp-rpc-transport
+;; without circular requires.  Remote children are signalled while the
+;; transport is still live and local relays are removed once it is dead; the
+;; notification callback routes process output and exit events.  Use depth 90
+;; to run late; these hooks are global.
 (add-hook 'tramp-rpc-transport-terminate-functions
-          #'tramp-rpc--terminate-managed-processes t)
+          #'tramp-rpc--terminate-managed-processes 90)
 (add-hook 'tramp-rpc-transport-cleanup-functions
-          #'tramp-rpc--cleanup-managed-processes t)
+          #'tramp-rpc--cleanup-managed-processes 90)
 (add-hook 'tramp-rpc-notification-functions
-          #'tramp-rpc--handle-process-notification t)
+          #'tramp-rpc--handle-process-notification 90)
 (add-hook 'tramp-rpc-controlmaster-shared-functions
-          #'tramp-rpc--controlmaster-direct-ssh-shared-p t)
+          #'tramp-rpc--controlmaster-direct-ssh-shared-p 90)
 
 (provide 'tramp-rpc-process)
 ;;; tramp-rpc-process.el ends here
