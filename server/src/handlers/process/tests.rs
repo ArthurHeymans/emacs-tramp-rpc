@@ -586,7 +586,7 @@ async fn pipe_streams_at_eof(pid: u32) -> bool {
 async fn remove_pipe_process(pid: u32) {
     let managed = registry().lock().remove(&pid);
     if let Some(mut managed) = managed
-        && managed.exit_status.is_none()
+        && managed.observed_exit().is_none()
         && let Some(pipe) = managed.as_pipe_mut()
     {
         let _ = pipe.child.start_kill();
@@ -1020,7 +1020,7 @@ async fn pipe_sigkill_publishes_status_for_in_flight_read_after_removal() {
         let managed = processes.get(&pid).expect("managed pipe process");
         (
             managed.as_pipe().expect("pipe backend").stdout.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     let stdout_guard = stdout.lock().await;
@@ -1528,7 +1528,7 @@ async fn pty_sigkill_publishes_status_for_in_flight_read_after_removal() {
         (
             managed.lifecycle.clone(),
             managed.as_pty().expect("PTY backend").io.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     let lifecycle_guard = lifecycle.lock().await;
@@ -1699,7 +1699,7 @@ async fn pty_sigkill_releases_registry_and_publishes_status() {
         .await
         .expect("start PTY");
         let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
-        let shared = Arc::clone(&registry().lock().get(&pid).unwrap().shared_exit_status);
+        let shared = Arc::clone(&registry().lock().get(&pid).unwrap().exit_status);
         if pushing {
             start_output_push(pid).await;
         }
@@ -1944,7 +1944,7 @@ async fn cleanup_kills_pty_descendants_after_status_reaps_direct_child() {
         registry()
             .lock()
             .get(&pid)
-            .and_then(|managed| managed.exit_status)
+            .and_then(|managed| managed.observed_exit())
             .is_some(),
         "direct PTY child should be reaped before cleanup"
     );
@@ -2463,8 +2463,7 @@ async fn pty_read_close_race_does_not_leak_duplicated_fds() {
             ManagedProcess {
                 child_pid: 0,
                 lifecycle: lifecycle.clone(),
-                exit_status: None,
-                shared_exit_status: Arc::new(StdMutex::new(None)),
+                exit_status: Arc::new(StdMutex::new(None)),
                 delivery: Delivery::Idle,
                 backend: ProcessBackend::Pty(PtyBackend {
                     async_fd: shared_fd,

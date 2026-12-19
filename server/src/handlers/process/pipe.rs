@@ -526,8 +526,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
     let managed = ManagedProcess {
         child_pid,
         lifecycle: Arc::new(Mutex::new(())),
-        exit_status: None,
-        shared_exit_status: Arc::new(StdMutex::new(None)),
+        exit_status: Arc::new(StdMutex::new(None)),
         delivery: Delivery::Idle,
         backend: ProcessBackend::Pipe(PipeBackend {
             stdin: Arc::new(Mutex::new(child.stdin.take())),
@@ -685,7 +684,7 @@ pub(super) async fn read_output_into(
             pipe.stdout.clone(),
             pipe.stderr.clone(),
             managed.lifecycle.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     // Try to read stdout/stderr (with optional blocking timeout) without
@@ -777,18 +776,16 @@ impl ReadResult {
 pub(super) fn poll_exit_status(
     managed: &mut ManagedProcess,
 ) -> std::io::Result<Option<ExitStatus>> {
-    if managed.exit_status.is_none()
-        && let Some(pipe) = managed.as_pipe_mut()
-    {
-        managed.exit_status = pipe.child.try_wait()?;
-        if managed.exit_status.is_some() {
-            *managed
-                .shared_exit_status
-                .lock()
-                .expect("shared pipe exit status lock") = managed.exit_status;
-        }
+    if let Some(status) = managed.observed_exit() {
+        return Ok(Some(status));
     }
-    Ok(managed.exit_status)
+    if let Some(pipe) = managed.as_pipe_mut()
+        && let Some(status) = pipe.child.try_wait()?
+    {
+        managed.record_exit(status);
+        return Ok(Some(status));
+    }
+    Ok(None)
 }
 
 async fn try_read_streams_into<ROut, RErr>(
@@ -949,7 +946,7 @@ pub(super) async fn wait_pipe_child(pid: u32) -> Result<Option<ExitStatus>, RpcE
 pub(super) async fn retire_pipe_process(pid: u32) {
     let removed = registry().lock().remove(&pid);
     if let Some(managed) = removed
-        && managed.exit_status.is_none()
+        && managed.observed_exit().is_none()
         && let ProcessBackend::Pipe(mut pipe) = managed.backend
     {
         tokio::spawn(async move {
@@ -973,7 +970,7 @@ pub(super) async fn terminate_pipe_process(
             (
                 managed.child_pid,
                 managed.lifecycle.clone(),
-                managed.shared_exit_status.clone(),
+                managed.exit_status.clone(),
             )
         })
     }) else {
@@ -994,12 +991,9 @@ pub(super) async fn terminate_pipe_process(
     let cached = registry()
         .lock()
         .get(&pid)
-        .and_then(|managed| managed.exit_status);
+        .and_then(|managed| managed.observed_exit());
     if cached.is_some() && !escalate {
         if signal == libc::SIGKILL {
-            *shared_exit_status
-                .lock()
-                .expect("shared pipe exit status lock") = cached;
             retire_pipe_process(pid).await;
         }
         return Ok(true);
@@ -1043,9 +1037,6 @@ pub(super) async fn terminate_pipe_process(
         *shared_exit_status
             .lock()
             .expect("shared pipe exit status lock") = Some(exit_status);
-        if let Some(managed) = registry().lock().get_mut(&pid) {
-            managed.exit_status = Some(exit_status);
-        }
         if signal == libc::SIGKILL {
             retire_pipe_process(pid).await;
         }

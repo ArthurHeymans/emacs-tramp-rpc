@@ -76,10 +76,9 @@ enum ProcessBackend {
 struct ManagedProcess {
     child_pid: u32,
     lifecycle: Arc<Mutex<()>>,
-    exit_status: Option<ExitStatus>,
-    // Retain an observed terminal status for a read that captured streams/fd
-    // before explicit SIGKILL removed its registry entry.
-    shared_exit_status: Arc<StdMutex<Option<ExitStatus>>>,
+    // Shared with in-flight reads, push teardown, and kills so an observed
+    // terminal status survives registry removal.
+    exit_status: Arc<StdMutex<Option<ExitStatus>>>,
     delivery: Delivery,
     backend: ProcessBackend,
 }
@@ -185,6 +184,16 @@ impl ManagedProcess {
         matches!(self.backend, ProcessBackend::Pty(_))
     }
 
+    /// Last observed terminal status, if any.
+    pub(super) fn observed_exit(&self) -> Option<ExitStatus> {
+        *self.exit_status.lock().expect("exit status lock")
+    }
+
+    /// Record a terminal status in the slot shared with in-flight readers.
+    pub(super) fn record_exit(&self, status: ExitStatus) {
+        *self.exit_status.lock().expect("exit status lock") = Some(status);
+    }
+
     /// Whether a kill, close or connection teardown owns this process.
     fn in_teardown(&self) -> bool {
         matches!(self.delivery, Delivery::TearingDown)
@@ -205,7 +214,7 @@ impl ManagedProcess {
             teardown: Teardown {
                 pid,
                 was_pushing: push.is_some(),
-                observed_exit: Arc::clone(&self.shared_exit_status),
+                observed_exit: Arc::clone(&self.exit_status),
             },
             push,
         }

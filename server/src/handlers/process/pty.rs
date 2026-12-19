@@ -365,8 +365,7 @@ pub(crate) async fn start_pty_outcome(params: Value) -> Result<(Value, u32), Rpc
     let managed = ManagedProcess {
         child_pid,
         lifecycle: Arc::new(Mutex::new(())),
-        exit_status: None,
-        shared_exit_status: Arc::new(StdMutex::new(None)),
+        exit_status: Arc::new(StdMutex::new(None)),
         delivery: Delivery::Idle,
         backend: ProcessBackend::Pty(PtyBackend {
             async_fd,
@@ -566,7 +565,7 @@ pub(super) async fn read_pty_into(pid: u32, buf: &mut [u8]) -> Result<PtyReadInt
         (
             Arc::clone(&managed.lifecycle),
             Arc::clone(&pty.io),
-            Arc::clone(&managed.shared_exit_status),
+            Arc::clone(&managed.exit_status),
             Arc::clone(&pty.async_fd),
         )
     };
@@ -659,26 +658,23 @@ pub(super) fn exit_status_from_wait_status(status: WaitStatus) -> ExitStatus {
 }
 
 pub(super) fn check_exit_status(managed: &mut ManagedProcess) -> (bool, Option<ExitStatus>) {
-    if managed.exit_status.is_none() {
-        let Some(rpid) = i32::try_from(managed.child_pid)
-            .ok()
-            .and_then(RustixPid::from_raw)
-        else {
-            return (false, None);
-        };
-        let status = match waitpid(Some(rpid), WaitOptions::NOHANG) {
-            Ok(Some((_, status))) if status.exited() || status.signaled() => {
-                exit_status_from_wait_status(status)
-            }
-            _ => return (false, None),
-        };
-        managed.exit_status = Some(status);
-        *managed
-            .shared_exit_status
-            .lock()
-            .expect("shared PTY exit status lock") = Some(status);
+    if let Some(status) = managed.observed_exit() {
+        return (true, Some(status));
     }
-    (true, managed.exit_status)
+    let Some(rpid) = i32::try_from(managed.child_pid)
+        .ok()
+        .and_then(RustixPid::from_raw)
+    else {
+        return (false, None);
+    };
+    let status = match waitpid(Some(rpid), WaitOptions::NOHANG) {
+        Ok(Some((_, status))) if status.exited() || status.signaled() => {
+            exit_status_from_wait_status(status)
+        }
+        _ => return (false, None),
+    };
+    managed.record_exit(status);
+    (true, Some(status))
 }
 
 /// Wait until the PTY master fd becomes readable.
@@ -854,7 +850,7 @@ pub(super) async fn wait_pty_pid(
 pub(super) async fn retire_pty_process(pid: u32, os_pid: u32) {
     let removed = registry().lock().remove(&pid);
     if let Some(managed) = removed
-        && managed.exit_status.is_none()
+        && managed.observed_exit().is_none()
     {
         tokio::spawn(async move {
             let _ = wait_pty_pid(os_pid, None).await;
@@ -880,7 +876,7 @@ pub(super) async fn terminate_pty_process(
                 managed.child_pid,
                 Arc::clone(&managed.lifecycle),
                 Arc::clone(&pty.io),
-                Arc::clone(&managed.shared_exit_status),
+                Arc::clone(&managed.exit_status),
                 Arc::clone(&pty.async_fd),
             ))
         })
@@ -919,17 +915,12 @@ pub(super) async fn terminate_pty_process(
     let cached = registry()
         .lock()
         .get(&pid)
-        .and_then(|managed| managed.exit_status);
-    if let Some(cached_exit_code) = cached
-        && !escalate
-    {
+        .and_then(|managed| managed.observed_exit());
+    if cached.is_some() && !escalate {
         // A previously reaped direct child is confirmed terminal death, even
         // when a caller used a non-fatal signal for this request.
         io.cancel();
         if remove {
-            *shared_exit_status
-                .lock()
-                .expect("shared PTY exit status lock") = Some(cached_exit_code);
             registry().lock().remove(&pid);
         }
         return Ok(true);
@@ -1004,8 +995,8 @@ pub(super) async fn terminate_pty_process(
                 .lock()
                 .expect("shared PTY exit status lock") = Some(exit_code);
             processes.remove(&pid);
-        } else if let Some(managed) = processes.get_mut(&pid) {
-            managed.exit_status = Some(exit_code);
+        } else if let Some(managed) = processes.get(&pid) {
+            managed.record_exit(exit_code);
         }
         return Ok(true);
     }
