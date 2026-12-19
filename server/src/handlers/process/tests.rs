@@ -229,13 +229,22 @@ async fn push_read_failure_retains_process_when_termination_fails() {
         let retained = registry()
             .lock()
             .get(&pid)
-            .map(|m| matches!(m.delivery, Delivery::Idle));
+            .map(|m| matches!(m.delivery, Delivery::Pushing(_)));
         assert_eq!(retained, Some(true), "pty={pty}");
 
-        cleanup_managed_processes()
-            .await
-            .expect("cleanup retry after push failure");
-        assert!(!registry().lock().contains_key(&pid), "pty={pty}");
+        let os_pid = registry()
+            .lock()
+            .get(&pid)
+            .map(|m| m.child_pid)
+            .expect("retained child pid");
+        signal_process_group(os_pid, libc::SIGKILL).expect("kill retained child");
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while registry().lock().contains_key(&pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(observed.is_ok(), "exit observer missed exit for pty={pty}");
     }
 }
 
