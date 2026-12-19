@@ -77,7 +77,9 @@ struct ManagedProcess {
     child_pid: u32,
     lifecycle: Arc<Mutex<()>>,
     // Shared with in-flight reads, push teardown, and kills so an observed
-    // terminal status survives registry removal.
+    // terminal status survives registry removal.  After `retire_pty_process`
+    // removes the entry, teardown may also record a synthesized `SIGKILL`
+    // status here that is not a confirmed reap.
     exit_status: Arc<StdMutex<Option<ExitStatus>>>,
     delivery: Delivery,
     backend: ProcessBackend,

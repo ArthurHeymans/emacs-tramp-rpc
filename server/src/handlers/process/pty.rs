@@ -987,29 +987,30 @@ pub(super) async fn terminate_pty_process(
         // the PTY master registered until read_pty observes terminal EOF;
         // a teardown removes it.
         let mut processes = registry().lock();
-        if remove {
+        if remove || processes.contains_key(&pid) {
             // Publish before discarding registry ownership.  An in-flight
             // read holds this Arc and must report the killed remote process,
             // not nil/zero local relay success.
             *shared_exit_status
                 .lock()
                 .expect("shared PTY exit status lock") = Some(exit_code);
+        }
+        if remove {
             processes.remove(&pid);
-        } else if let Some(managed) = processes.get(&pid) {
-            managed.record_exit(exit_code);
         }
         return Ok(true);
     }
 
     if remove {
-        // SIGKILL was delivered but the bounded reap did not observe a status
-        // (for example, another waiter consumed it).  The explicit kill still
-        // has deterministic abnormal process semantics for an in-flight read.
+        // Retire before storing the synthetic SIGKILL status so
+        // `retire_pty_process` still sees an unreaped child and spawns a
+        // background reap.  Holding `lifecycle` keeps in-flight readers from
+        // observing the removal before the fallback status is published.
+        retire_pty_process(pid, os_pid).await;
         shared_exit_status
             .lock()
             .expect("shared PTY exit status lock")
             .get_or_insert(ExitStatus::from_raw(libc::SIGKILL));
-        retire_pty_process(pid, os_pid).await;
         return Ok(true);
     }
 
