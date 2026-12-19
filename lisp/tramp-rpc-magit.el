@@ -323,9 +323,10 @@ containing characters such as `|' cannot collide with a different argv vector."
                          tramp-rpc-magit--ignorable-git-global-config)))
   "Global git arguments used for prefetched git commands.")
 
-(defconst tramp-rpc-magit--uncacheable-git-subcommands
-  '("update-index")
-  "Git subcommands that must never be served from the Magit process cache.")
+(defconst tramp-rpc-magit--readonly-git-subcommands
+  '("cat-file" "describe" "diff" "for-each-ref" "log" "ls-files"
+    "ls-tree" "merge-base" "rev-list" "rev-parse" "status")
+  "Git subcommands that are read-only and may be served from the Magit cache.")
 
 (defconst tramp-rpc-magit--state-files
   '("MERGE_HEAD" "REVERT_HEAD" "CHERRY_PICK_HEAD" "ORIG_HEAD"
@@ -893,12 +894,99 @@ our prefetch command/key."
       (setq rest (cdr rest)))
     (and safe rest)))
 
+(defun tramp-rpc-magit--git-output-flag-p (args)
+  "Return non-nil if ARGS contain a `--output' option before `--'."
+  (let ((found nil))
+    (while (and args (not found) (not (equal (car args) "--")))
+      (when (let ((arg (car args)))
+              (or (equal arg "--output")
+                  (string-prefix-p "--output=" arg)))
+        (setq found t))
+      (setq args (cdr args)))
+    found))
+
+(defun tramp-rpc-magit--git-config-readonly-p (rest)
+  "Return non-nil if `git config' arguments REST only read configuration."
+  (let ((read-flag nil)
+        (safe t)
+        (positional 0)
+        (first-positional nil))
+    (while (and rest safe)
+      (let ((arg (car rest)))
+        (cond
+         ((equal arg "--")
+          (when (and (null first-positional) (cdr rest))
+            (setq first-positional (cadr rest)))
+          (setq positional (+ positional (length (cdr rest)))
+                rest nil))
+         ((member arg '("--list" "-l" "--get" "--get-all"
+                        "--get-regexp" "--get-urlmatch"))
+          (setq read-flag t
+                rest (cdr rest)))
+         ((member arg '("--default" "--type"))
+          (if (cdr rest)
+              (setq rest (cddr rest))
+            (setq safe nil)))
+         ((member arg '("-z" "--null" "--bool" "--int" "--bool-or-int"
+                        "--path" "--expiry-date" "--local" "--global"
+                        "--system" "--worktree" "--includes" "--include"
+                        "--no-includes" "--show-origin" "--show-scope"
+                        "--name-only"))
+          (setq rest (cdr rest)))
+         ((string-prefix-p "-" arg)
+          (setq safe nil))
+         (t
+          (when (null first-positional)
+            (setq first-positional arg))
+          (setq positional (1+ positional)
+                rest (cdr rest))))))
+    ;; A single bare word without a section dot can be a subcommand such as
+    ;; `git config edit' (Git 2.46+), not a legacy config key lookup.
+    (and safe
+         (or read-flag
+             (and (= positional 1)
+                  first-positional
+                  (string-match-p "\\." first-positional))))))
+
+(defun tramp-rpc-magit--git-symbolic-ref-readonly-p (rest)
+  "Return non-nil if `git symbolic-ref' arguments REST only read a ref."
+  (let ((safe t)
+        (positional 0))
+    (while (and rest safe)
+      (let ((arg (car rest)))
+        (cond
+         ((equal arg "--")
+          (setq positional (+ positional (length (cdr rest)))
+                rest nil))
+         ((member arg '("--short" "-q" "--quiet" "--no-recurse" "--recurse"))
+          (setq rest (cdr rest)))
+         ((string-prefix-p "-" arg)
+          (setq safe nil))
+         (t
+          (setq positional (1+ positional)
+                rest (cdr rest))))))
+    (and safe (= positional 1))))
+
 (defun tramp-rpc-magit--git-cacheable-args-p (args)
-  "Return non-nil if normalized git ARGS may be cached."
-  (let ((subcommand (car args)))
+  "Return non-nil if normalized git ARGS are read-only and may be cached."
+  (let ((subcommand (car args))
+        (rest (cdr args)))
     (and subcommand
          (not (string-prefix-p "-" subcommand))
-         (not (member subcommand tramp-rpc-magit--uncacheable-git-subcommands)))))
+         (not (tramp-rpc-magit--git-output-flag-p rest))
+         (cond
+          ((member subcommand tramp-rpc-magit--readonly-git-subcommands) t)
+          ((equal subcommand "remote")
+           (or (null rest) (equal (car rest) "get-url")))
+          ((equal subcommand "reflog")
+           (or (null rest)
+               (member (car rest) '("show" "list" "exists"))
+               (string-prefix-p "-" (car rest))))
+          ((equal subcommand "symbolic-ref")
+           (tramp-rpc-magit--git-symbolic-ref-readonly-p rest))
+          ((equal subcommand "config")
+           (tramp-rpc-magit--git-config-readonly-p rest))
+          (t nil)))))
 
 (defun tramp-rpc-magit--git-cache-safe-environment-p ()
   "Return non-nil if the dynamic environment is safe for git cache reuse."

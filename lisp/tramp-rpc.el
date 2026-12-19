@@ -515,11 +515,22 @@ Only a missing file's write check falls back to its immediate parent."
   "Like `file-executable-p' for TRAMP-RPC FILENAME."
   (tramp-rpc--file-access-p filename "x"))
 
+(defun tramp-rpc--stat-nonexistent-error-p (err)
+  "Return non-nil if `file-error' ERR represents ELOOP or ENOTDIR.
+Inspects only the structured RPC error data attached by
+`tramp-rpc--signal-rpc-error', never rendered message text or filenames."
+  (let* ((tail (car (last (cdr err))))
+         (data (and (consp tail) (consp (car tail)) tail))
+         (error-kind (and data (alist-get 'error_kind data)))
+         (os-errno (and data (alist-get 'os_errno data))))
+    (or (member error-kind '("symlink_loop" "not_a_directory"))
+        (memql os-errno '(20 40)))))
+
 (defun tramp-rpc--call-file-stat (vec localname &optional lstat)
   "Call file.stat for LOCALNAME on VEC, returning nil if file doesn't exist.
 If LSTAT is non-nil, don't follow symlinks.
-Uses `tramp-rpc--call' internally but converts file-missing and
-ELOOP errors to nil (the file effectively doesn't exist for stat)."
+Uses `tramp-rpc--call' internally but converts file-missing,
+ELOOP, and ENOTDIR errors to nil (the file effectively doesn't exist for stat)."
   (let* ((use-cache (not (eq remote-file-name-inhibit-cache t)))
          (cache-key (tramp-rpc--file-stat-cache-key vec localname lstat))
          (cached (if use-cache
@@ -531,7 +542,11 @@ ELOOP errors to nil (the file effectively doesn't exist for stat)."
       (let ((params (append (tramp-rpc--encode-path localname)
                             (when lstat '((lstat . t))))))
         (condition-case err
-            (let ((stat (tramp-rpc--call vec "file.stat" params)))
+            ;; Suppress TRAMP's signal hook around the RPC call: it flattens
+            ;; `signal' data into a single string, destroying `error_kind' and
+            ;; `os_errno' before `tramp-rpc--stat-nonexistent-error-p' runs.
+            (let ((stat (let (signal-hook-function)
+                          (tramp-rpc--call vec "file.stat" params))))
               (when use-cache
                 (tramp-rpc--cache-file-stat-result vec localname stat lstat))
               stat)
@@ -543,14 +558,12 @@ ELOOP errors to nil (the file effectively doesn't exist for stat)."
            ;; Return nil for ELOOP (symlink loop) and ENOTDIR (path component
            ;; is not a directory, e.g. "file.py/.editorconfig") - the file
            ;; can't be resolved, so it effectively doesn't exist for stat purposes.
-           (let ((message (error-message-string err)))
-             (if (or (string-match-p "Too many levels of symbolic links" message)
-                     (string-match-p "Not a directory" message))
-                 (progn
-                   (when use-cache
-                     (tramp-rpc--cache-file-stat-result vec localname nil lstat))
-                   nil)
-               (signal (car err) (cdr err))))))))))
+           (if (tramp-rpc--stat-nonexistent-error-p err)
+               (progn
+                 (when use-cache
+                   (tramp-rpc--cache-file-stat-result vec localname nil lstat))
+                 nil)
+             (signal (car err) (cdr err)))))))))
 
 (defun tramp-rpc--file-exists-cache-lookup (filename &optional vec)
   "Return cached `file-exists-p' value for FILENAME on VEC, or `not-cached'.
@@ -908,8 +921,10 @@ signaled."
              (decode
               (lambda (local raw)
                 (condition-case err
-                    (let ((stat (tramp-rpc--batch-result-or-signal
-                                 "file.stat" local raw)))
+                    ;; Keep structured RPC error data intact for the handler.
+                    (let ((stat (let (signal-hook-function)
+                                  (tramp-rpc--batch-result-or-signal
+                                   "file.stat" local raw))))
                       (when use-cache
                         (tramp-rpc--cache-file-stat-result vec local stat nil))
                       stat)
@@ -918,14 +933,13 @@ signaled."
                      (tramp-rpc--cache-file-stat-result vec local nil nil))
                    nil)
                   (file-error
-                   (let ((message (error-message-string err)))
-                     (if (or (string-match-p "Too many levels of symbolic links" message)
-                             (string-match-p "Not a directory" message))
-                         (progn
-                           (when use-cache
-                             (tramp-rpc--cache-file-stat-result vec local nil nil))
-                           nil)
-                       (signal (car err) (cdr err)))))))))
+                   (if (tramp-rpc--stat-nonexistent-error-p err)
+                       (progn
+                         (when use-cache
+                           (tramp-rpc--cache-file-stat-result
+                            vec local nil nil))
+                         nil)
+                     (signal (car err) (cdr err))))))))
         (let ((stat1 (funcall decode local1 (nth 0 results))))
           (cons stat1
                 (and (or stat1 (not first-required))
@@ -1720,9 +1734,10 @@ PRESERVE-PERMISSIONS non-nil preserves file permissions."
                                       (file-name-unquote v1-localname)))
                              (dest . ,(tramp-rpc--path-to-bin
                                        (file-name-unquote v2-localname)))
-                             (preserve . ,(if (or keep-time preserve-uid-gid
-                                                   preserve-permissions)
-                                              t :msgpack-false))
+                             (preserve_permissions . ,(if preserve-permissions
+                                                          t :msgpack-false))
+                             (preserve_times . ,(if keep-time
+                                                    t :msgpack-false))
                              (overwrite . ,(if ok-if-already-exists
                                                t :msgpack-false))))
           (when preserve-uid-gid
@@ -1874,7 +1889,6 @@ COPY-CONTENTS non-nil copies directory contents."
                 (tramp-rpc--call v1 "file.copy"
                                  `((src . ,(tramp-rpc--path-to-bin src-localname))
                                    (dest . ,(tramp-rpc--path-to-bin actual-dest-localname))
-                                   (preserve . ,(if keep-date t :msgpack-false))
                                    (preserve_permissions . t)
                                    (preserve_times . ,(if keep-date t :msgpack-false))
                                    (overwrite . t)
@@ -3096,23 +3110,26 @@ Check if file ownership would be preserved when creating FILENAME.
 If GROUP is non-nil, also check that group would be preserved.
 Uses cached `file-attributes' and connection-cached remote uid/gid,
 so this typically requires no RPC calls."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
-    (with-tramp-file-property
-        v localname
-        (format "file-ownership-preserved-p%s" (if group "-group" ""))
-      (let ((attributes (file-attributes filename 'integer)))
-        ;; Return t if the file doesn't exist, since it's true that no
-        ;; information would be lost by an (attempted) delete and create.
-        (or (null attributes)
-            (and
-             (= (file-attribute-user-id attributes)
-                (tramp-get-remote-uid v 'integer))
-             (or (not group)
-                 ;; On BSD-derived systems files always inherit the
-                 ;; parent directory's group, so skip the group-gid test.
-                 (tramp-check-remote-uname v tramp-bsd-unames)
-                 (= (file-attribute-group-id attributes)
-                    (tramp-get-remote-gid v 'integer)))))))))
+  (let ((expanded (tramp-rpc--expand-preserving-hops filename)))
+    (with-parsed-tramp-file-name expanded nil
+      (with-tramp-file-property
+          v localname
+          (tramp-rpc--file-property-key
+           v localname
+           (format "file-ownership-preserved-p%s" (if group "-group" "")))
+        (let ((attributes (file-attributes expanded 'integer)))
+          ;; Return t if the file doesn't exist, since it's true that no
+          ;; information would be lost by an (attempted) delete and create.
+          (or (null attributes)
+              (and
+               (= (file-attribute-user-id attributes)
+                  (tramp-get-remote-uid v 'integer))
+               (or (not group)
+                   ;; On BSD-derived systems files always inherit the
+                   ;; parent directory's group, so skip the group-gid test.
+                   (tramp-check-remote-uname v tramp-bsd-unames)
+                   (= (file-attribute-group-id attributes)
+                      (tramp-get-remote-gid v 'integer))))))))))
 
 (defun tramp-rpc-handle-expand-file-name (name &optional dir)
   "Like `expand-file-name' for TRAMP-RPC files.
@@ -3446,12 +3463,15 @@ cleanup of all connections has run."
             (process (cdr generation)))
         (when (processp process)
           (tramp-rpc--cleanup-connection-generation
-           process vec "explicit global disconnect\n" :explicit-disconnect t)
-          (tramp-rpc--cleanup-controlmaster vec))))
+           process vec "explicit global disconnect\n" :explicit-disconnect t))))
     (clrhash tramp-rpc--watch-leases)
     (tramp-rpc--cleanup-file-notify-for-connection)
-    ;; Include direct SSH PTYs whose RPC generation died before global cleanup.
+    ;; Delete all remaining relays (including direct SSH PTYs whose RPC
+    ;; generation died earlier) before checking ControlMaster sharing.
     (tramp-rpc--cleanup-managed-processes)
+    (dolist (generation generations)
+      (when (processp (cdr generation))
+        (tramp-rpc--cleanup-controlmaster (car generation))))
     ;; Also kill orphaned auth buffers from failed connection attempts.
     (dolist (buf (buffer-list))
       (when (string-match-p "\\` \\*tramp-rpc-auth " (buffer-name buf))
