@@ -2,7 +2,7 @@
 
 //! File metadata operations
 
-use crate::protocol::{FileAttributes, FileType, RpcError, RpcPath, from_value};
+use crate::protocol::{FileAttributes, FileType, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -27,7 +27,7 @@ pub async fn stat(params: Value) -> HandlerResult {
         lstat: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     match get_file_attributes(path, params.lstat).await {
@@ -50,7 +50,7 @@ pub async fn access(params: Value) -> HandlerResult {
         check_parent_if_missing: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let mode = params
         .mode
         .bytes()
@@ -226,7 +226,7 @@ pub async fn truename(params: Value) -> HandlerResult {
         path: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
 

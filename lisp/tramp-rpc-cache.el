@@ -64,6 +64,20 @@ so `file-notify' consumers receive every filesystem notification.")
 (defvar tramp-rpc-fs-rescan-functions nil
   "Functions called with (PROCESS) when the server reports an fs.events rescan.")
 
+(defvar tramp-rpc-file-exists-cache-functions nil
+  "Functions queried before falling back to `tramp-rpc--file-exists-cache'.
+Each function receives FILENAME (possibly unexpanded) and should return
+`not-cached' or the cached boolean existence value.")
+
+(defvar tramp-rpc-process-file-cache-lookup-function nil
+  "Optional function called by `tramp-rpc-handle-process-file' to look up cache.
+Called with (PROGRAM ARGS); returns (EXIT-CODE . STDOUT) on a hit or nil.")
+
+(defvar tramp-rpc-process-file-after-run-functions nil
+  "Functions run after `process.run' completes in `tramp-rpc-handle-process-file'.
+Each function is called with:
+  (VEC DIRECTORY PROGRAM ARGS INFILE CACHE-OUTPUT-P EXIT-CODE STDOUT).")
+
 ;; ============================================================================
 ;; Cache infrastructure
 ;; ============================================================================

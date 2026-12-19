@@ -152,7 +152,6 @@ fn method_doc(method: &Method) -> Option<MethodDoc> {
             params: &[
                 "src",
                 "dest",
-                "preserve?",
                 "preserve_permissions?",
                 "preserve_times?",
                 "overwrite?",
