@@ -579,33 +579,24 @@ inhibition bypasses the stored entry without purging it."
           (if stat-cached t nil)
         (tramp-rpc--cache-lookup tramp-rpc--file-exists-cache cache-key vec)))))
 
-(defvar tramp-rpc-file-exists-cache-functions nil
-  "Functions queried before falling back to `tramp-rpc--file-exists-cache'.
-Each function receives expanded FILENAME and should return `not-cached'
-or the cached boolean existence value.")
-
-(defvar tramp-rpc-process-file-cache-lookup-function nil
-  "Optional function called by `tramp-rpc-handle-process-file' to look up cache.
-Called with (PROGRAM ARGS); returns (EXIT-CODE . STDOUT) on a hit or nil.")
-
-(defvar tramp-rpc-process-file-after-run-functions nil
-  "Functions run after `process.run' completes in `tramp-rpc-handle-process-file'.
-Each function is called with:
-  (VEC DIRECTORY PROGRAM ARGS INFILE CACHE-OUTPUT-P EXIT-CODE STDOUT).")
-
 (defun tramp-rpc--lookup-external-file-exists (filename)
   "Query `tramp-rpc-file-exists-cache-functions' for FILENAME."
-  (let ((functions tramp-rpc-file-exists-cache-functions)
-        (result 'not-cached))
-    (while (and functions (eq result 'not-cached))
-      (setq result (funcall (pop functions) filename)))
+  (let ((result 'not-cached))
+    (run-hook-wrapped
+     'tramp-rpc-file-exists-cache-functions
+     (lambda (fn)
+       (let ((value (funcall fn filename)))
+         (unless (eq value 'not-cached)
+           (setq result value)
+           t))))
     result))
 
 (defun tramp-rpc-handle-file-exists-p (filename)
   "Like `file-exists-p' for TRAMP-RPC files.
-Uses TRAMP-RPC caches and Magit ancestor scan data before falling back to a
-single `file.stat' RPC.  This avoids latency-amplified marker scans from
-Projectile, project.el, and editorconfig during Magit section expansion.
+Uses TRAMP-RPC caches and registered external file-exists caches before
+falling back to a single `file.stat' RPC.  This avoids latency-amplified
+marker scans from Projectile, project.el, and editorconfig during Magit
+section expansion.
 FILENAME is the file name being handled."
   (or
    ;; Preserve TRAMP's completion/root and non-essential fast paths, but avoid
@@ -2773,7 +2764,7 @@ ARGS contains the original function arguments."
     ;; Unquote localname in case of file-name-quoted paths (e.g. /: prefix),
     ;; and treat an empty one as the remote home directory.
     (setq localname (tramp-rpc--process-directory localname))
-    ;; Try serving from magit prefetch cache first (no RPC needed)
+    ;; Try serving from the external process-file cache first (no RPC needed).
     (let* ((cache-output-p (and (null infile)
                                 (tramp-rpc--process-file-cache-output-p destination)))
            (cached (when (and cache-output-p

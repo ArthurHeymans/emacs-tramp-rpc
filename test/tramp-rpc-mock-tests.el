@@ -3123,7 +3123,7 @@ registry."
                     "/rpc:mock:/tmp/" nil
                     (lambda (event) (push event stopped)))
                    file-notify-descriptors)
-          ;; `file-notify--rm-descriptor' queues its stopped event through
+          ;; On Emacs 31, removing a descriptor queues its stopped event through
           ;; `insert-special-event'.  Deliver it synchronously so the callback
           ;; runs inside this test's dynamically bound descriptor tables.
           (cl-letf (((symbol-function 'insert-special-event)
@@ -3374,15 +3374,27 @@ registry."
         (tramp-rpc-magit--process-cache-store "git" cmd 0 "ok\n")
         (should (equal (tramp-rpc-magit--process-cache-lookup "git" cmd)
                        '(0 . "ok\n"))))
-      ;; Mutators with non-cacheable destinations (e.g. `magit-call-git')
-      ;; still clear the active status memo.
-      (tramp-rpc-magit--process-cache-store
-       "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
-      (tramp-rpc-magit--process-file-after-run
-       (tramp-dissect-file-name "/ssh:mock:/repo/")
-       "/ssh:mock:/repo/" "git" '("add" "foo") nil nil 0 "")
-      (should-not (tramp-rpc-magit--process-cache-lookup
-                   "git" '("rev-parse" "--show-toplevel"))))))
+      ;; Through `tramp-rpc-handle-process-file' with a non-cacheable
+      ;; destination (as `magit-call-git' uses), read-only commands keep the
+      ;; status memo while mutating commands clear it.
+      (cl-letf (((symbol-function 'tramp-rpc--process-environment) #'ignore)
+                ((symbol-function 'tramp-rpc--decode-output)
+                 (lambda (output) output))
+                ((symbol-function 'tramp-rpc--call)
+                 (lambda (&rest _)
+                   '((exit_code . 0) (stdout . "") (stderr . "")))))
+        (with-temp-buffer
+          (tramp-rpc-magit--process-cache-store
+           "git" '("rev-parse" "--show-toplevel") 0 "/repo\n")
+          (should (= 0 (tramp-rpc-handle-process-file
+                        "git" nil t nil "rev-parse" "--show-toplevel")))
+          (should (equal (tramp-rpc-magit--process-cache-lookup
+                          "git" '("rev-parse" "--show-toplevel"))
+                         '(0 . "/repo\n")))
+          (should (= 0 (tramp-rpc-handle-process-file
+                        "git" nil t nil "add" "foo")))
+          (should-not (tramp-rpc-magit--process-cache-lookup
+                       "git" '("rev-parse" "--show-toplevel"))))))))
 
 (ert-deftest tramp-rpc-mock-test-magit-prefetched-commands-are-cacheable ()
   "Every git command queued by Magit prefetch passes the read-only allowlist."
