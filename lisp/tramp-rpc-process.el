@@ -47,6 +47,7 @@
 (declare-function tramp-rpc-protocol-signal-description "tramp-rpc-protocol"
                   (signal &optional os))
 (declare-function tramp-rpc--cached-system-info "tramp-rpc-transport" (vec))
+(declare-function tramp-rpc--controlmaster-socket-path "tramp-rpc-transport" (vec))
 (declare-function tramp-rpc--process-directory "tramp-rpc-transport" (localname))
 (declare-function tramp-rpc--sudo-ssh-user "tramp-rpc-transport" (vec))
 
@@ -1793,9 +1794,25 @@ transport loss; explicit disconnect and global cleanup still remove them."
 (defun tramp-rpc-process-unload-function ()
   "Unload function for tramp-rpc-process.
 Cleans up managed pipe and PTY processes."
+  (remove-hook 'tramp-rpc-controlmaster-shared-functions
+               #'tramp-rpc--controlmaster-direct-ssh-shared-p)
   (tramp-rpc--cleanup-managed-processes)
   ;; Return nil to allow normal unload to proceed
   nil)
+
+(defun tramp-rpc--controlmaster-direct-ssh-shared-p (socket-path)
+  "Return non-nil when a live direct SSH PTY is using SOCKET-PATH."
+  (catch 'shared
+    (maphash
+     (lambda (process remote)
+       (when-let* (((tramp-rpc--remote-process-direct-ssh-p remote))
+                   ((process-live-p process))
+                   (remote-vec (tramp-rpc-remote-process-vec remote))
+                   ((equal socket-path
+                           (tramp-rpc--controlmaster-socket-path remote-vec))))
+         (throw 'shared t)))
+     tramp-rpc--managed-processes)
+    nil))
 
 (defun tramp-rpc--dispatch-process-notification (local-process method params)
   "Apply process notification METHOD with PARAMS to relay LOCAL-PROCESS."
@@ -1842,6 +1859,8 @@ processes that are already gone."
           #'tramp-rpc--cleanup-managed-processes t)
 (add-hook 'tramp-rpc-notification-functions
           #'tramp-rpc--handle-process-notification t)
+(add-hook 'tramp-rpc-controlmaster-shared-functions
+          #'tramp-rpc--controlmaster-direct-ssh-shared-p t)
 
 (provide 'tramp-rpc-process)
 ;;; tramp-rpc-process.el ends here

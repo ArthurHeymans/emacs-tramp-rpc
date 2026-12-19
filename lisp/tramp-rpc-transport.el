@@ -80,6 +80,11 @@ No RPC can be sent any more; functions remove local state tied to PROCESS.")
 METHOD is the notification name, for example \"fs.events\", and PARAMS its
 decoded parameters.  Notifications nobody handles are discarded.")
 
+(defvar tramp-rpc-controlmaster-shared-functions nil
+  "Predicates called with (SOCKET-PATH) when checking ControlMaster sharing.
+Return non-nil when a live consumer outside `tramp-rpc--connections' (such as
+a direct SSH PTY) is using SOCKET-PATH.")
+
 (define-error 'tramp-rpc-server-unavailable
   "TRAMP-RPC server binary is unavailable" 'remote-file-error)
 
@@ -1454,20 +1459,22 @@ A connection other than EXCEPT-PROCESS is considered to share the socket when
 its process is live and its ControlMaster socket path equals VEC's.  Tearing
 down VEC's ControlMaster in that case would disrupt the still-live connection."
   (let ((socket-path (tramp-rpc--controlmaster-socket-path vec)))
-    (catch 'shared
-      (maphash
-       (lambda (_key conn)
-         (let ((other-process (tramp-rpc-connection-process conn))
-               (other-vec (tramp-rpc-connection-vec conn)))
-           (when (and other-process
-                      other-vec
-                      (not (eq other-process except-process))
-                      (process-live-p other-process)
-                      (equal socket-path
-                             (tramp-rpc--controlmaster-socket-path other-vec)))
-             (throw 'shared t))))
-       tramp-rpc--connections)
-      nil)))
+    (or (catch 'shared
+          (maphash
+           (lambda (_key conn)
+             (let ((other-process (tramp-rpc-connection-process conn))
+                   (other-vec (tramp-rpc-connection-vec conn)))
+               (when (and other-process
+                          other-vec
+                          (not (eq other-process except-process))
+                          (process-live-p other-process)
+                          (equal socket-path
+                                 (tramp-rpc--controlmaster-socket-path other-vec)))
+                 (throw 'shared t))))
+           tramp-rpc--connections)
+          nil)
+        (run-hook-with-args-until-success
+         'tramp-rpc-controlmaster-shared-functions socket-path))))
 
 (defun tramp-rpc--cleanup-controlmaster-unlocked (vec)
   "Clean up VEC's owned ControlMaster while holding its lifecycle mutex.

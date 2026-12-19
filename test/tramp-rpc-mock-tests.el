@@ -5368,6 +5368,30 @@ the methods called."
                      (tramp-rpc--controlmaster-socket-path sudo-vec))
                    direct))))
 
+(ert-deftest tramp-rpc-mock-test-controlmaster-shared-with-direct-ssh-pty ()
+  "A live direct SSH PTY keeps its ControlMaster socket marked shared."
+  (let* ((tramp-rpc-controlmaster-path "~/.ssh/tramp-rpc/%C")
+         (tramp-default-proxies-alist
+          '(("target" "root" "/rpc:user@target:")
+            ("target" "user" "/ssh:gw1:")))
+         (rpc-vec (tramp-dissect-file-name "/rpc:user@target:/path"))
+         (sudo-vec (make-tramp-file-name
+                    :method "sudo" :user "root"
+                    :host "target" :localname "/path"))
+         (pty (make-process :name "tramp-rpc-test-direct-pty"
+                            :command '("cat")
+                            :connection-type 'pipe
+                            :noquery t))
+         (tramp-rpc--connections (make-hash-table :test 'equal))
+         (tramp-rpc--managed-processes (make-hash-table :test 'eq))
+         (tramp-rpc--pid-index (make-hash-table :test 'equal)))
+    (unwind-protect
+        (progn
+          (tramp-rpc--track-managed-process pty rpc-vec nil nil 'direct-ssh-pty)
+          (should (tramp-rpc--controlmaster-socket-shared-p sudo-vec)))
+      (when (process-live-p pty)
+        (delete-process pty)))))
+
 (ert-deftest tramp-rpc-mock-test-controlmaster-socket-single-pass-escape ()
   "Socket path expands tokens in one pass and matches OpenSSH's controlpath."
   (let* ((tramp-rpc-controlmaster-path "/tmp/tramp-rpc-%%-%r-%p-%u-%H")
