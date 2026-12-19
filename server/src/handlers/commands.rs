@@ -42,8 +42,8 @@ static PARALLEL_CHILD_ADMISSIONS: LazyLock<Semaphore> =
 /// Run multiple commands concurrently.
 ///
 /// Each command is driven by Tokio, allowing transport cancellation to stop
-/// its whole process group.  Returns a map
-/// of key -> {exit_code, stdout, stderr} for each command.
+/// its whole process group.  Returns an array of
+/// `{key, result: {exit_code, signal, stdout, stderr}}` entries in order.
 ///
 /// This replaces the old `magit.status` handler: instead of hardcoding
 /// ~30 git commands on the server, the client sends exactly the commands
@@ -100,7 +100,7 @@ pub async fn run_parallel(params: Value) -> HandlerResult {
     let params: Params = parse_params(params)?;
 
     if params.commands.is_empty() {
-        return Ok(Value::Map(vec![]));
+        return Ok(Value::Array(vec![]));
     }
 
     // Enforce command count limit to prevent resource exhaustion

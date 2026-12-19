@@ -729,6 +729,17 @@ async fn test_process_run_stdin_closed_early_still_completes() {
 }
 
 #[tokio::test]
+async fn test_commands_run_parallel_empty_returns_array() {
+    let result = handlers::commands::run_parallel(Value::Map(vec![(
+        Value::String("commands".into()),
+        Value::Array(vec![]),
+    )]))
+    .await
+    .unwrap();
+    assert_eq!(result, Value::Array(vec![]));
+}
+
+#[tokio::test]
 async fn test_commands_run_parallel_stdin_broken_pipe_preserves_output() {
     let command = Value::Map(vec![
         (Value::String("key".into()), Value::String("head".into())),
