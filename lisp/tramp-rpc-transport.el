@@ -1373,7 +1373,7 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
     ;; if a stale cached password is rejected.
     (cl-labels
         ((start-with-sudo (binary-path)
-           (condition-case nil
+           (condition-case err
                (tramp-rpc--start-server-process vec binary-path sudo-password)
              (tramp-rpc-sudo-password-required
               (setq sudo-password
@@ -1388,12 +1388,14 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
                  (tramp-rpc--start-server-process
                   vec binary-path sudo-password))))
              (tramp-rpc-sudo-auth-rejected
-              (when sudo
-                (setq sudo-password
-                      (tramp-rpc--sudo-read-password
-                       vec (tramp-rpc--sudo-ssh-user vec)))
-                (tramp-rpc--start-server-process
-                 vec binary-path sudo-password))))))
+              (if sudo
+                  (progn
+                    (setq sudo-password
+                          (tramp-rpc--sudo-read-password
+                           vec (tramp-rpc--sudo-ssh-user vec)))
+                    (tramp-rpc--start-server-process
+                     vec binary-path sudo-password))
+                (signal (car err) (cdr err)))))))
       (if (eq (tramp-rpc-deploy-plan-mode tramp-rpc-deploy--plan) 'never)
           ;; Never-deploy mode: use the configured path directly, no fallback.
           (let ((binary-path (tramp-rpc-deploy-ensure-binary vec)))
@@ -1401,7 +1403,9 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
                 (progn
                   (tramp-rpc--cleanup-bootstrap-connection vec)
                   (start-with-sudo binary-path))
-              (tramp-rpc-incompatible-server
+              ((tramp-rpc-incompatible-server
+                tramp-rpc-sudo-auth-rejected
+                tramp-rpc-sudo-password-required)
                (tramp-rpc--cleanup-failed-connection vec)
                (signal (car err) (cdr err)))
               (remote-file-error

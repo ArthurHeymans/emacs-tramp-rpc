@@ -7522,6 +7522,26 @@ Without one, they name no user, so ssh's configuration applies."
           (delete-process proc))
         (tramp-rpc--remove-connection vec)))))
 
+(ert-deftest tramp-rpc-mock-test-connect-resignals-sudo-auth-error-without-sudo ()
+  "A sudo auth error is not swallowed in normal or never-deploy mode."
+  :tags '(:sudo)
+  (let ((vec (tramp-dissect-file-name "/rpc:alice@server:/"))
+        (tramp-rpc-use-controlmaster nil))
+    (dolist (never-deploy '(nil t))
+      (let ((tramp-rpc-deploy-never-deploy never-deploy))
+        (cl-letf (((symbol-function 'tramp-rpc-deploy-ensure-binary)
+                   (lambda (_vec) "/tmp/tramp-rpc-server"))
+                  ((symbol-function 'tramp-rpc--cleanup-bootstrap-connection)
+                   #'ignore)
+                  ((symbol-function 'tramp-rpc--sudo-read-password)
+                   (lambda (&rest _)
+                     (ert-fail "unexpected sudo password prompt")))
+                  ((symbol-function 'tramp-rpc--start-server-process)
+                   (lambda (&rest _)
+                     (signal 'tramp-rpc-sudo-auth-rejected '("rejected")))))
+          (should-error (tramp-rpc--connect vec)
+                        :type 'tramp-rpc-sudo-auth-rejected))))))
+
 (ert-deftest tramp-rpc-mock-test-start-server-quit-cleans-partial-connection ()
   "Interrupting the readiness probe removes the partial connection."
   (let ((vec (tramp-dissect-file-name "/rpc:mock:/"))
