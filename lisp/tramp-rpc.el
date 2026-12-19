@@ -515,11 +515,22 @@ Only a missing file's write check falls back to its immediate parent."
   "Like `file-executable-p' for TRAMP-RPC FILENAME."
   (tramp-rpc--file-access-p filename "x"))
 
+(defun tramp-rpc--stat-nonexistent-error-p (err)
+  "Return non-nil if `file-error' ERR represents ELOOP or ENOTDIR.
+Inspects only the structured RPC error data attached by
+`tramp-rpc--signal-rpc-error', never rendered message text or filenames."
+  (let* ((tail (car (last (cdr err))))
+         (data (and (consp tail) (consp (car tail)) tail))
+         (error-kind (and data (alist-get 'error_kind data)))
+         (os-errno (and data (alist-get 'os_errno data))))
+    (or (member error-kind '("symlink_loop" "not_a_directory"))
+        (memql os-errno '(20 40)))))
+
 (defun tramp-rpc--call-file-stat (vec localname &optional lstat)
   "Call file.stat for LOCALNAME on VEC, returning nil if file doesn't exist.
 If LSTAT is non-nil, don't follow symlinks.
-Uses `tramp-rpc--call' internally but converts file-missing and
-ELOOP errors to nil (the file effectively doesn't exist for stat)."
+Uses `tramp-rpc--call' internally but converts file-missing,
+ELOOP, and ENOTDIR errors to nil (the file effectively doesn't exist for stat)."
   (let* ((use-cache (not (eq remote-file-name-inhibit-cache t)))
          (cache-key (tramp-rpc--file-stat-cache-key vec localname lstat))
          (cached (if use-cache
@@ -543,14 +554,12 @@ ELOOP errors to nil (the file effectively doesn't exist for stat)."
            ;; Return nil for ELOOP (symlink loop) and ENOTDIR (path component
            ;; is not a directory, e.g. "file.py/.editorconfig") - the file
            ;; can't be resolved, so it effectively doesn't exist for stat purposes.
-           (let ((message (error-message-string err)))
-             (if (or (string-match-p "Too many levels of symbolic links" message)
-                     (string-match-p "Not a directory" message))
-                 (progn
-                   (when use-cache
-                     (tramp-rpc--cache-file-stat-result vec localname nil lstat))
-                   nil)
-               (signal (car err) (cdr err))))))))))
+           (if (tramp-rpc--stat-nonexistent-error-p err)
+               (progn
+                 (when use-cache
+                   (tramp-rpc--cache-file-stat-result vec localname nil lstat))
+                 nil)
+             (signal (car err) (cdr err)))))))))
 
 (defun tramp-rpc--file-exists-cache-lookup (filename &optional vec)
   "Return cached `file-exists-p' value for FILENAME on VEC, or `not-cached'.
@@ -918,14 +927,13 @@ signaled."
                      (tramp-rpc--cache-file-stat-result vec local nil nil))
                    nil)
                   (file-error
-                   (let ((message (error-message-string err)))
-                     (if (or (string-match-p "Too many levels of symbolic links" message)
-                             (string-match-p "Not a directory" message))
-                         (progn
-                           (when use-cache
-                             (tramp-rpc--cache-file-stat-result vec local nil nil))
-                           nil)
-                       (signal (car err) (cdr err)))))))))
+                   (if (tramp-rpc--stat-nonexistent-error-p err)
+                       (progn
+                         (when use-cache
+                           (tramp-rpc--cache-file-stat-result
+                            vec local nil nil))
+                         nil)
+                     (signal (car err) (cdr err))))))))
         (let ((stat1 (funcall decode local1 (nth 0 results))))
           (cons stat1
                 (and (or stat1 (not first-required))

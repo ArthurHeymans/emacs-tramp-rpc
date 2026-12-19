@@ -5089,19 +5089,25 @@ the methods called."
           (should (gethash lstat-key tramp-rpc--file-stat-cache)))
       (tramp-rpc--invalidate-cache-for-path filename))))
 
-(ert-deftest tramp-rpc-mock-test-file-stat-file-error-message-matched ()
-  "`file.stat' treats ELOOP/ENOTDIR file-error messages as missing."
+(ert-deftest tramp-rpc-mock-test-file-stat-structured-enotdir-cached ()
+  "`file.stat' treats structured ENOTDIR and ELOOP errors as missing and caches nil."
   (let* ((filename "/rpc:mockhost:/tmp/file/.editorconfig")
          (vec (tramp-dissect-file-name filename))
          (key (tramp-rpc--file-stat-cache-key vec "/tmp/file/.editorconfig" nil)))
     (unwind-protect
-        (cl-letf (((symbol-function 'tramp-rpc--call)
-                   (lambda (_vec _method _params)
-                     (signal 'file-error
-                             '("RPC" "Not a directory" "/tmp/file/.editorconfig")))))
-          (should-not (tramp-rpc--call-file-stat
-                       vec "/tmp/file/.editorconfig"))
-          (should (gethash key tramp-rpc--file-stat-cache)))
+        (dolist (spec '(("not_a_directory" . 20)
+                        ("symlink_loop" . 40)))
+          (tramp-rpc--invalidate-cache-for-path filename)
+          (cl-letf (((symbol-function 'tramp-rpc--call)
+                     (lambda (_vec _method _params)
+                       (tramp-rpc--signal-rpc-error
+                        "file.stat" (car spec) -32000 (cdr spec)
+                        "/tmp/file/.editorconfig"
+                        `((error_kind . ,(car spec)) (os_errno . ,(cdr spec)))))))
+            (should-not (tramp-rpc--call-file-stat
+                         vec "/tmp/file/.editorconfig"))
+            (should (gethash key tramp-rpc--file-stat-cache))
+            (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
       (tramp-rpc--invalidate-cache-for-path filename))))
 
 (ert-deftest tramp-rpc-mock-test-subtree-invalidation-clears-descendant-caches ()
@@ -9743,6 +9749,55 @@ Becoming root needs no password here, but becoming deploy does."
                          "/hopped")))
       (tramp-flush-connection-properties direct)
       (tramp-flush-connection-properties hopped))))
+
+(ert-deftest tramp-rpc-mock-test-call-file-stat-ignores-filename-text ()
+  "Stat error classification uses structured RPC data, never filenames or messages."
+  (let* ((vec (tramp-dissect-file-name "/rpc:user@target:/"))
+         (local "/tmp/Not a directory")
+         (key (tramp-rpc--file-stat-cache-key vec local nil))
+         (remote-file-name-inhibit-cache nil))
+    (unwind-protect
+        (progn
+          ;; `permission-denied' is a subtype of `file-error'; filename text
+          ;; must not turn it into a cached nonexistent entry.
+          (dolist (case `((,tramp-rpc-protocol-error-permission-denied
+                           13 ((error_kind . "permission_denied") (os_errno . 13))
+                           permission-denied)
+                          (,tramp-rpc-protocol-error-permission-denied
+                           13 nil permission-denied)
+                          (-32000 16 ((error_kind . "resource_busy") (os_errno . 16))
+                           remote-file-error)))
+            (cl-letf (((symbol-function 'tramp-rpc--call)
+                       (lambda (&rest _)
+                         (tramp-rpc--signal-rpc-error
+                          "file.stat" "Not a directory"
+                          (nth 0 case) (nth 1 case) local (nth 2 case)))))
+              (should-error (tramp-rpc--call-file-stat vec local)
+                            :type (nth 3 case)))
+            (should-not (gethash key tramp-rpc--file-stat-cache)))
+          ;; Batched follow-stats propagates non-ELOOP/ENOTDIR errors too.
+          (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                     (lambda (&rest _)
+                       (list (list :error -32000 :message "busy"
+                                   :data '((error_kind . "resource_busy")
+                                           (os_errno . 16)))
+                             nil))))
+            (should-error (tramp-rpc--batch-follow-stats vec local "/tmp/other")
+                          :type 'remote-file-error))
+          ;; Batched structured ELOOP returns nil and caches the miss.
+          (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                     (lambda (&rest _)
+                       (list (list :error -32000 :message "symlink loop"
+                                   :data '((error_kind . "symlink_loop")
+                                           (os_errno . 40)))
+                             nil))))
+            (should-not (car (tramp-rpc--batch-follow-stats vec local "/tmp/other")))
+            (should (gethash key tramp-rpc--file-stat-cache))
+            (should-not (cdr (gethash key tramp-rpc--file-stat-cache)))))
+      (tramp-rpc--invalidate-cache-for-path
+       "/rpc:user@target:/tmp/Not a directory")
+      (tramp-rpc--invalidate-cache-for-path
+       "/rpc:user@target:/tmp/other"))))
 
 (ert-deftest tramp-rpc-mock-test-bounded-magit-caches-prune-expired-and-overflow ()
   "Ancestor, prefetch, and process cache tables remain bounded."
