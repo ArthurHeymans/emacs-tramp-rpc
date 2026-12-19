@@ -1728,9 +1728,10 @@ PRESERVE-PERMISSIONS non-nil preserves file permissions."
                                       (file-name-unquote v1-localname)))
                              (dest . ,(tramp-rpc--path-to-bin
                                        (file-name-unquote v2-localname)))
-                             (preserve . ,(if (or keep-time preserve-uid-gid
-                                                   preserve-permissions)
-                                              t :msgpack-false))
+                             (preserve_permissions . ,(if preserve-permissions
+                                                          t :msgpack-false))
+                             (preserve_times . ,(if keep-time
+                                                    t :msgpack-false))
                              (overwrite . ,(if ok-if-already-exists
                                                t :msgpack-false))))
           (when preserve-uid-gid
@@ -1882,7 +1883,6 @@ COPY-CONTENTS non-nil copies directory contents."
                 (tramp-rpc--call v1 "file.copy"
                                  `((src . ,(tramp-rpc--path-to-bin src-localname))
                                    (dest . ,(tramp-rpc--path-to-bin actual-dest-localname))
-                                   (preserve . ,(if keep-date t :msgpack-false))
                                    (preserve_permissions . t)
                                    (preserve_times . ,(if keep-date t :msgpack-false))
                                    (overwrite . t)

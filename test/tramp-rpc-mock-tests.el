@@ -9918,9 +9918,35 @@ Becoming root needs no password here, but becoming deploy does."
        "/rpc:mock:/source" "/rpc:mock:/dest" t t t t))
     (setq calls (nreverse calls))
     (should (equal (mapcar #'car calls) '("file.copy" "file.chown")))
-    (should (eq (alist-get 'preserve (cdr (car calls))) t))
+    (should (eq (alist-get 'preserve_permissions (cdr (car calls))) t))
+    (should (eq (alist-get 'preserve_times (cdr (car calls))) t))
+    (should-not (assq 'preserve (cdr (car calls))))
     (should (= (alist-get 'uid (cdr (cadr calls))) 42))
     (should (= (alist-get 'gid (cdr (cadr calls))) 84))))
+
+(ert-deftest tramp-rpc-mock-test-copy-file-preserve-flags-independent ()
+  "Same-remote `file.copy' passes keep-time and preserve-permissions separately."
+  (dolist (spec '((t nil nil t :msgpack-false)
+                  (nil nil t :msgpack-false t)
+                  (nil t nil :msgpack-false :msgpack-false)))
+    (let (params)
+      (cl-letf (((symbol-function 'tramp-rpc--call-batch)
+                 (lambda (&rest _args)
+                   '(((type . "file") (uid . 42) (gid . 84)) nil)))
+                ((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec method call-params)
+                   (when (equal method "file.copy")
+                     (setq params call-params))
+                   t))
+                ((symbol-function 'tramp-flush-file-properties) #'ignore)
+                ((symbol-function 'tramp-flush-directory-properties) #'ignore)
+                ((symbol-function 'tramp-rpc--invalidate-cache-for-path) #'ignore))
+        (tramp-rpc--copy-file-same-remote
+         "/rpc:mock:/source" "/rpc:mock:/dest"
+         t (nth 0 spec) (nth 1 spec) (nth 2 spec)))
+      (should-not (assq 'preserve params))
+      (should (eq (alist-get 'preserve_times params) (nth 3 spec)))
+      (should (eq (alist-get 'preserve_permissions params) (nth 4 spec))))))
 
 (ert-deftest tramp-rpc-mock-test-remote-stderr-command-wrapper-is-argv-safe ()
   "Redirection preserves literal argv, stderr paths and the exit status."
