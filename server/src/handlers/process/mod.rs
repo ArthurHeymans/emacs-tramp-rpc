@@ -370,6 +370,30 @@ fn set_test_process_group_signal_error(error: Option<i32>) {
         .expect("test process-group signal error lock") = error;
 }
 
+fn send_pid_signal(pid: u32, signal: i32, group: bool) -> std::io::Result<()> {
+    let target = i32::try_from(pid)
+        .ok()
+        .and_then(RustixPid::from_raw)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
+    let result = if signal == 0 {
+        if group {
+            rustix::process::test_kill_process_group(target)
+        } else {
+            rustix::process::test_kill_process(target)
+        }
+    } else {
+        let signal = rustix_signal(signal).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
+        })?;
+        if group {
+            rustix::process::kill_process_group(target, signal)
+        } else {
+            rustix::process::kill_process(target, signal)
+        }
+    };
+    result.map_err(std::io::Error::from)
+}
+
 fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(error) = *TEST_PROCESS_GROUP_SIGNAL_ERROR
@@ -380,18 +404,7 @@ fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(error));
     }
 
-    let pgid = i32::try_from(pid)
-        .ok()
-        .and_then(RustixPid::from_raw)
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
-    if signal == 0 {
-        rustix::process::test_kill_process_group(pgid).map_err(std::io::Error::from)
-    } else {
-        let signal = rustix_signal(signal).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
-        })?;
-        rustix::process::kill_process_group(pgid, signal).map_err(std::io::Error::from)
-    }
+    send_pid_signal(pid, signal, true)
 }
 
 fn rustix_signal(signal: i32) -> Option<RustixSignal> {
@@ -406,18 +419,7 @@ fn rustix_signal(signal: i32) -> Option<RustixSignal> {
 }
 
 fn signal_process(pid: u32, signal: i32) -> std::io::Result<()> {
-    let pid = i32::try_from(pid)
-        .ok()
-        .and_then(RustixPid::from_raw)
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
-    if signal == 0 {
-        rustix::process::test_kill_process(pid).map_err(std::io::Error::from)
-    } else {
-        let signal = rustix_signal(signal).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
-        })?;
-        rustix::process::kill_process(pid, signal).map_err(std::io::Error::from)
-    }
+    send_pid_signal(pid, signal, false)
 }
 
 #[derive(Deserialize)]

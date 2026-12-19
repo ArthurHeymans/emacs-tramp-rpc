@@ -415,7 +415,11 @@ impl FilteredWatcher {
         paths
     }
 
-    fn remove_path_watch(&mut self, path: &Path) -> Result<(), notify::Error> {
+    fn remove_path_watch_inner(
+        &mut self,
+        path: &Path,
+        best_effort: bool,
+    ) -> Result<(), notify::Error> {
         match self.path_watch_counts.get(path).copied() {
             Some(count) if count > 1 => {
                 if let Some(count) = self.path_watch_counts.get_mut(path) {
@@ -424,30 +428,26 @@ impl FilteredWatcher {
                 Ok(())
             }
             Some(_) => {
-                self.inner.unwatch(path)?;
-                self.path_watch_counts.remove(path);
-                Ok(())
+                let result = self.inner.unwatch(path);
+                if best_effort || result.is_ok() {
+                    self.path_watch_counts.remove(path);
+                }
+                if best_effort { Ok(()) } else { result }
             }
-            None => self.inner.unwatch(path),
+            None => {
+                let result = self.inner.unwatch(path);
+                if best_effort { Ok(()) } else { result }
+            }
         }
+    }
+
+    fn remove_path_watch(&mut self, path: &Path) -> Result<(), notify::Error> {
+        self.remove_path_watch_inner(path, false)
     }
 
     /// Teardown variant: drop logical ownership even if backend unwatch fails.
     fn remove_path_watch_best_effort(&mut self, path: &Path) {
-        match self.path_watch_counts.get(path).copied() {
-            Some(count) if count > 1 => {
-                if let Some(count) = self.path_watch_counts.get_mut(path) {
-                    *count -= 1;
-                }
-            }
-            Some(_) => {
-                let _ = self.inner.unwatch(path);
-                self.path_watch_counts.remove(path);
-            }
-            None => {
-                let _ = self.inner.unwatch(path);
-            }
-        }
+        let _ = self.remove_path_watch_inner(path, true);
     }
 
     fn collect_recursive_dirs(root: &Path) -> HashSet<PathBuf> {
