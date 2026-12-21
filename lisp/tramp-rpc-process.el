@@ -2165,7 +2165,7 @@ every process the reattach does not list."
     relays))
 
 (defun tramp-rpc--relay-binary-path (relay)
-  "Return the server binary whose daemon runs RELAY's process, or nil."
+  "Return the server binary behind the daemon of RELAY's process, or nil."
   (let* ((info (gethash relay tramp-rpc--managed-processes))
          (transport (and info
                          (tramp-rpc--connection-transport

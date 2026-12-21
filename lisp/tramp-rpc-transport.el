@@ -269,8 +269,8 @@ Each Emacs session talks to its own remote daemons.  See
 
 (defun tramp-rpc--compute-local-host-id ()
   "Return a stable, whitespace-free identifier for this local machine.
-Unlike `system-name', this does not change on macOS when DHCP or VPN
-changes the hostname.  Falls back to `system-name'."
+Unlike the function `system-name', this does not change on macOS when DHCP
+or VPN changes the hostname.  Falls back to the function `system-name'."
   (let* ((default-directory (expand-file-name "~/"))
          (raw
           (or
@@ -1657,7 +1657,7 @@ Generous because SSH authentication can fall back through several methods
 when an agent does not answer non-interactive requests.")
 
 (defun tramp-rpc--ssh-probe-command (vec &optional socket-path)
-  "Return an SSH command that checks VEC's host accepts us without prompts.
+  "Return an SSH command to test non-interactive login to VEC's host.
 With SOCKET-PATH the command establishes the ControlMaster there and exits
 once it runs in the background, so the reconnect that follows reuses it.
 Without, it runs `true' over a connection of its own."
