@@ -408,6 +408,41 @@ socket path."
   "Return non-nil when transport PROCESS talks to a persistent daemon."
   (and (processp process) (process-get process :tramp-rpc-persistent)))
 
+(defcustom tramp-rpc-ssh-args nil
+  "Raw SSH arguments to pass when connecting.
+This is a list of strings that are passed directly to SSH.
+For example: \\='(\"-v\" \"-F\" \"/path/to/config\")
+
+Unlike `tramp-rpc-ssh-options' which adds -o options, this allows
+passing any SSH command-line arguments."
+  :type '(repeat string)
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-use-direct-ssh-pty t
+  "Whether to use direct SSH connections for PTY processes.
+When non-nil, interactive terminal processes (`vterm', `shell-mode',
+`term-mode') use a direct SSH connection with `-t` for the PTY.  This provides
+much lower latency than the RPC-based PTY.  The SSH connection reuses the
+existing ControlMaster socket, so authentication is already handled.
+
+Note: `signal-process' on direct SSH PTY sends signal to the local SSH
+process, which may not propagate to the remote process in all cases."
+  :type 'boolean
+  :group 'tramp-rpc)
+
+
+;; ============================================================================
+;; Connection management
+;; ============================================================================
+
+(defvar tramp-rpc--connections (make-hash-table :test 'equal)
+  "Hash table mapping normalized connection keys to `tramp-rpc-connection'.
+Keys include target method/user/host/port plus the effective route (explicit
+or hidden TRAMP ad-hoc proxy hops).")
+
+(defvar tramp-rpc--connection-lifecycle-mutexes (make-hash-table :test 'equal)
+  "Mutexes serializing connection replacement and ControlMaster teardown.")
+
 (defconst tramp-rpc--daemon-shutdown-timeout 3
   "Seconds to wait for a daemon to acknowledge `daemon.shutdown'.")
 
@@ -452,41 +487,6 @@ remote processes, so they must not run until the idle timeout."
           (accept-process-output nil 0.05))))))
 
 (add-hook 'kill-emacs-hook #'tramp-rpc--shutdown-all-daemons)
-
-(defcustom tramp-rpc-ssh-args nil
-  "Raw SSH arguments to pass when connecting.
-This is a list of strings that are passed directly to SSH.
-For example: \\='(\"-v\" \"-F\" \"/path/to/config\")
-
-Unlike `tramp-rpc-ssh-options' which adds -o options, this allows
-passing any SSH command-line arguments."
-  :type '(repeat string)
-  :group 'tramp-rpc)
-
-(defcustom tramp-rpc-use-direct-ssh-pty t
-  "Whether to use direct SSH connections for PTY processes.
-When non-nil, interactive terminal processes (`vterm', `shell-mode',
-`term-mode') use a direct SSH connection with `-t` for the PTY.  This provides
-much lower latency than the RPC-based PTY.  The SSH connection reuses the
-existing ControlMaster socket, so authentication is already handled.
-
-Note: `signal-process' on direct SSH PTY sends signal to the local SSH
-process, which may not propagate to the remote process in all cases."
-  :type 'boolean
-  :group 'tramp-rpc)
-
-
-;; ============================================================================
-;; Connection management
-;; ============================================================================
-
-(defvar tramp-rpc--connections (make-hash-table :test 'equal)
-  "Hash table mapping normalized connection keys to `tramp-rpc-connection'.
-Keys include target method/user/host/port plus the effective route (explicit
-or hidden TRAMP ad-hoc proxy hops).")
-
-(defvar tramp-rpc--connection-lifecycle-mutexes (make-hash-table :test 'equal)
-  "Mutexes serializing connection replacement and ControlMaster teardown.")
 
 ;; `tramp-rpc--managed-processes' is defined in tramp-rpc-process.el (loaded
 ;; via require below).  Per-request state (pending IDs, buffered responses,
