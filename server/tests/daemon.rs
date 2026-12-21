@@ -43,6 +43,17 @@ impl Home {
         std::fs::read_to_string(self.daemon_file(sid, "log")).unwrap_or_default()
     }
 
+    /// OS PID of the process the daemon for SID registered as PID.
+    fn os_pid(&self, sid: &str, pid: u64) -> i32 {
+        let marker = format!("process.start: pid={pid} os_pid=");
+        let log = self.log(sid);
+        let rest = &log[log.find(&marker).expect("process.start log line") + marker.len()..];
+        rest.split_whitespace()
+            .next()
+            .and_then(|os_pid| os_pid.parse().ok())
+            .expect("os_pid")
+    }
+
     fn daemon_pid(&self, sid: &str) -> Option<i32> {
         std::fs::read_to_string(self.daemon_file(sid, "pid"))
             .ok()?
@@ -533,7 +544,12 @@ fn reattach_terminates_superseded_daemons_and_their_processes() {
         ("emacs1-conn-old", "emacs1-conn-new", "emacs2-conn-old");
     let mut old = Client::connect(&home, old_sid);
     old.call("system.info", Value::Nil);
-    let orphan = start(&mut old, "sleep 30") as i32;
+    let orphan = home.os_pid(old_sid, start(&mut old, "sleep 30"));
+    assert_eq!(
+        unsafe { libc::kill(orphan, 0) },
+        0,
+        "orphan runs before reattach"
+    );
     let old_daemon = home.daemon_pid(old_sid).expect("old daemon pid");
     old.kill();
     let mut unrelated = Client::connect(&home, unrelated_sid);

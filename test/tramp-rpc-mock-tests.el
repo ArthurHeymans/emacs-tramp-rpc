@@ -8717,7 +8717,6 @@ discard it for being unreadable."
 
 (ert-deftest tramp-rpc-mock-test-own-remote-path-prefers-server-path ()
   "`tramp-own-remote-path' uses the server's PATH without a login shell."
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
   (let ((tramp-rpc-remote-path nil)
         (tramp-remote-path '(tramp-own-remote-path "/usr/bin"))
         (tramp-rpc-own-remote-path-from-server t)
@@ -8743,36 +8742,23 @@ discard it for being unreadable."
         (should (equal (tramp-rpc--compute-remote-path vec)
                        '(("/login/bin" "/usr/bin") . t)))))))
 
-(ert-deftest tramp-rpc-mock-test-file-executable-p-uses-server-flag ()
-  "The server's access(X_OK) flag decides without uid/gid/groups lookups."
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
-  (dolist (flag '(t :msgpack-false))
-    (cl-letf (((symbol-function 'tramp-rpc--call-file-stat)
-               (lambda (_vec _localname &optional _lstat)
-                 `((type . "file") (mode . ,#o100644) (uid . 1) (gid . 1)
-                   (executable . ,flag))))
+(ert-deftest tramp-rpc-mock-test-file-executable-p-uses-server-access ()
+  "The server's access(X_OK) result decides without uid/gid/groups lookups."
+  (dolist (case '((0 . t) (13 . nil)))
+    (cl-letf (((symbol-function 'tramp-rpc--call-file-access)
+               (lambda (_vec _path mode &optional _parent)
+                 (should (equal mode "x"))
+                 `((errno . ,(car case)) (message . ""))))
               ((symbol-function 'tramp-get-remote-uid)
                (lambda (&rest _) (error "uid must not be fetched")))
+              ((symbol-function 'tramp-get-remote-gid)
+               (lambda (&rest _) (error "gid must not be fetched")))
               ((symbol-function 'tramp-get-remote-groups)
                (lambda (&rest _) (error "groups must not be fetched"))))
-      (let ((file (format "/rpc:host:/bin/exec-flag-%s" flag)))
+      (let ((file (format "/rpc:host:/bin/exec-errno-%s" (car case))))
         (tramp-flush-file-properties (tramp-dissect-file-name file) "/bin/")
-        (should (eq (eq flag t)
+        (should (eq (cdr case)
                     (and (tramp-rpc-handle-file-executable-p file) t)))))))
-
-(ert-deftest tramp-rpc-mock-test-file-executable-p-owner-skips-groups ()
-  "Without the server flag, an owner-executable file needs no group lookup."
-  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
-  (cl-letf (((symbol-function 'tramp-rpc--call-file-stat)
-             (lambda (_vec _localname &optional _lstat)
-               `((type . "file") (mode . ,#o100744) (uid . 42) (gid . 7))))
-            ((symbol-function 'tramp-get-remote-uid) (lambda (&rest _) 42))
-            ((symbol-function 'tramp-get-remote-gid) (lambda (&rest _) 1))
-            ((symbol-function 'tramp-get-remote-groups)
-             (lambda (&rest _) (error "groups must not be fetched"))))
-    (let ((file "/rpc:host:/bin/owner-exec"))
-      (tramp-flush-file-properties (tramp-dissect-file-name file) "/bin/")
-      (should (tramp-rpc-handle-file-executable-p file)))))
 
 (ert-deftest tramp-rpc-mock-test-compute-remote-path-reports-failed-fetch ()
   "A failed login-shell PATH fetch leaves the result incomplete."
@@ -13685,6 +13671,39 @@ which alone would hide what shut the process down."
       (should (< (cl-position "ConnectTimeout=30" args :test #'equal)
                  (cl-position "ConnectTimeout=10" args :test #'equal))))))
 
+(ert-deftest tramp-rpc-mock-test-persist-probe-succeeds-with-foreground-master ()
+  "With ControlPersist no the probe reports success while its master runs on."
+  (let* ((vec (tramp-dissect-file-name "/rpc:probe-foreground:/tmp/"))
+         (dir (make-temp-file "tramp-rpc-probe" t))
+         (socket (expand-file-name "socket" dir))
+         (tramp-rpc-use-controlmaster t)
+         (tramp-rpc--owned-controlmasters (make-hash-table :test 'equal))
+         (tramp-rpc--probe-timeout 10)
+         (result 'pending)
+         probe)
+    (unwind-protect
+        (cl-letf (((symbol-function 'tramp-rpc--controlmaster-socket-path)
+                   (lambda (_vec) socket))
+                  ((symbol-function 'tramp-rpc--ensure-controlmaster-directory) #'ignore)
+                  ((symbol-function 'tramp-rpc--controlmaster-active-p)
+                   (lambda (_vec) (file-exists-p socket)))
+                  ;; Like `ssh -N' with ControlPersist no: creates the socket,
+                  ;; then keeps running in the foreground.
+                  ((symbol-function 'tramp-rpc--ssh-probe-command)
+                   (lambda (_vec _socket-path)
+                     (list "sh" "-c" (format "sleep 0.3; : > %s; exec sleep 30"
+                                             (shell-quote-argument socket))))))
+          (setq probe (tramp-rpc--start-reachability-probe
+                       vec (lambda (reachable) (setq result reachable))))
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (eq result 'pending) (< (float-time) deadline))
+              (accept-process-output nil 0.1)))
+          (should (eq result t))
+          (should (process-live-p probe))
+          (should (eq (car (gethash socket tramp-rpc--owned-controlmasters)) probe)))
+      (when (process-live-p probe) (delete-process probe))
+      (delete-directory dir t))))
+
 (ert-deftest tramp-rpc-mock-test-persist-probe-honors-user-ssh-options ()
   "Probe SSH command places user `tramp-rpc-ssh-options' before defaults."
   (let* ((vec (tramp-dissect-file-name "/rpc:probe-opts:/tmp/"))
@@ -13811,6 +13830,7 @@ which alone would hide what shut the process down."
            (_old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
            (ran nil)
            (errored nil)
+           (connected nil)
            (dummy-timer (run-at-time 600 nil #'ignore)))
       (unwind-protect
           (progn
@@ -13819,8 +13839,13 @@ which alone would hide what shut the process down."
             (puthash key (list :vec vec :attempt 0 :timer dummy-timer)
                      tramp-rpc--persist-reconnects)
             (cl-letf (((symbol-function 'tramp-rpc--ensure-connection)
-                       (lambda (&rest _) (error "Must not block from timer"))))
-              (let ((this-command 'some-previous-command))
+                       (lambda (&rest _)
+                         (setq connected t)
+                         (error "Must not block from timer"))))
+              ;; Emacs clears `this-command' once a command finishes, so an
+              ;; idle timer sees nil; a timer inside a running command may
+              ;; reconnect synchronously by design.
+              (let ((this-command nil))
                 (run-at-time
                  0 nil
                  (lambda ()
@@ -13832,6 +13857,9 @@ which alone would hide what shut the process down."
                   (while (and (not ran) (< (float-time) deadline))
                     (accept-process-output nil 0.01)))))
             (should ran)
+            ;; `persist-resume' turns a connect error into the same
+            ;; `remote-file-error', so check the connect itself never ran.
+            (should-not connected)
             (should errored))
         (cancel-timer dummy-timer)))))
 

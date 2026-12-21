@@ -210,9 +210,7 @@ async fn route(method: Method, params: Value) -> HandlerResult {
         Method::ProcessWrite => process::write(params).await,
         Method::ProcessCloseStdin => process::close_stdin(params).await,
         Method::ProcessKill => process::kill(params).await,
-        Method::ProcessReattach => process::reattach(params).await,
         Method::ProcessAck => process::ack(params).await,
-        Method::DaemonShutdown => crate::daemon::shutdown_handler().await,
         Method::ProcessSignal => process::signal_pid(params).await,
 
         // PTY (pseudo-terminal) process operations
@@ -251,6 +249,14 @@ async fn route(method: Method, params: Value) -> HandlerResult {
         )),
         Method::ProcessStartPty => Err(RpcError::invalid_params(
             "process.start_pty must be sent as its own request",
+        )),
+        // Their effect (waking the persistent sender, stopping the daemon)
+        // runs only after their own top-level response is sent.
+        Method::ProcessReattach => Err(RpcError::invalid_params(
+            "process.reattach must be sent as its own request",
+        )),
+        Method::DaemonShutdown => Err(RpcError::invalid_params(
+            "daemon.shutdown must be sent as its own request",
         )),
         Method::Unknown(name) => Err(RpcError::method_not_found(&name)),
     }
@@ -350,6 +356,32 @@ mod tests {
                 .expect("bounded executor task should complete"),
             (0..total).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_requests_with_post_send_effects() {
+        for method in ["process.reattach", "daemon.shutdown"] {
+            let batch = batch_execute(msgpack_map! {
+                "requests" => Value::Array(vec![msgpack_map! { "method" => method }]),
+            })
+            .await
+            .expect("batch itself succeeds");
+            let error_code = batch
+                .as_map()
+                .and_then(|map| map.iter().find(|(key, _)| key.as_str() == Some("results")))
+                .and_then(|(_, value)| value.as_array())
+                .and_then(|results| results.first())
+                .and_then(Value::as_map)
+                .and_then(|entry| entry.iter().find(|(key, _)| key.as_str() == Some("error")))
+                .and_then(|(_, value)| value.as_map())
+                .and_then(|error| error.iter().find(|(key, _)| key.as_str() == Some("code")))
+                .and_then(|(_, value)| value.as_i64());
+            assert_eq!(
+                error_code,
+                Some(RpcError::INVALID_PARAMS as i64),
+                "{method}"
+            );
+        }
     }
 
     #[tokio::test]

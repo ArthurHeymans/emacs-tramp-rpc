@@ -1658,8 +1658,9 @@ when an agent does not answer non-interactive requests.")
 
 (defun tramp-rpc--ssh-probe-command (vec &optional socket-path)
   "Return an SSH command to test non-interactive login to VEC's host.
-With SOCKET-PATH the command establishes the ControlMaster there and exits
-once it runs in the background, so the reconnect that follows reuses it.
+With SOCKET-PATH the command establishes the ControlMaster there, so the
+reconnect that follows reuses it; it exits once the master runs in the
+background, or keeps running as the master when `ControlPersist' is no.
 Without, it runs `true' over a connection of its own."
   (let* ((sudo-ssh-user (tramp-rpc--detect-sudo-elevation vec))
          (user (or sudo-ssh-user (tramp-file-name-user vec)))
@@ -1695,18 +1696,23 @@ when CALLBACK has already been called."
       (progn (funcall callback t) nil)
     (let* ((socket-path (and tramp-rpc-use-controlmaster
                              (tramp-rpc--controlmaster-socket-path vec)))
-           done timer process)
+           done timer poll process)
       (when socket-path
         (tramp-rpc--ensure-controlmaster-directory)
         ;; Not active, so stale: OpenSSH refuses to create a master on it.
         (when (file-exists-p socket-path)
           (remhash socket-path tramp-rpc--owned-controlmasters)
           (delete-file socket-path)))
-      (cl-flet ((finish (reachable)
-                  (unless done
-                    (setq done t)
-                    (when timer (cancel-timer timer))
-                    (funcall callback reachable))))
+      (cl-labels ((finish (reachable)
+                    (unless done
+                      (setq done t)
+                      (when timer (cancel-timer timer))
+                      (when poll (cancel-timer poll))
+                      (funcall callback reachable)))
+                  (own-socket (probe)
+                    (let ((attrs (file-attributes socket-path 'integer)))
+                      (puthash socket-path (cons probe (nth 10 attrs))
+                               tramp-rpc--owned-controlmasters))))
         (setq process
               (make-process
                :name (format " *tramp-rpc-probe %s*" (tramp-file-name-host vec))
@@ -1719,11 +1725,22 @@ when CALLBACK has already been called."
                    (let ((reachable (and (eq (process-exit-status probe) 0)
                                          (or (null socket-path)
                                              (file-exists-p socket-path)))))
-                     (when (and reachable socket-path)
-                       (let ((attrs (file-attributes socket-path 'integer)))
-                         (puthash socket-path (cons probe (nth 10 attrs))
-                                  tramp-rpc--owned-controlmasters)))
+                     (when (and reachable socket-path (not done))
+                       (own-socket probe))
                      (finish reachable))))))
+        ;; With `tramp-rpc-controlmaster-persist' "no" the master stays in
+        ;; the foreground and never exits to report success, so detect its
+        ;; socket answering and keep the live probe as the owned master.
+        (when socket-path
+          (setq poll (run-at-time
+                      0.5 0.5
+                      (lambda ()
+                        (when (and (not done)
+                                   (process-live-p process)
+                                   (file-exists-p socket-path)
+                                   (tramp-rpc--controlmaster-active-p vec))
+                          (own-socket process)
+                          (finish t))))))
         (setq timer (run-at-time tramp-rpc--probe-timeout nil
                                  (lambda ()
                                    (when (process-live-p process)
