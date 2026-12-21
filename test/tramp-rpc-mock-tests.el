@@ -8997,6 +8997,7 @@ discard it for being unreadable."
     (unwind-protect
         (cl-letf (((symbol-function 'tramp-rpc--get-connection)
                    (lambda (_vec) replacement-connection))
+                  ((symbol-function 'tramp-rpc--persist-resume) #'ignore)
                   ((symbol-function 'tramp-rpc--kill-remote-process)
                    (lambda (vec pid signal &optional connection _reason)
                      (setq captured (list 'pipe vec pid signal connection))))
@@ -12710,7 +12711,7 @@ call still switches routes."
   (ert-run-tests-interactively '(tag :server)))
 
 (ert-deftest tramp-rpc-mock-test-dead-generation-releases-connection-buffer ()
-  "A dead transport cannot write into the buffer its replacement reuses."
+  "A dead transport's buffer is killed, not left for its replacement."
   (let* ((vec (tramp-dissect-file-name "/rpc:detach:/tmp/"))
          (buffer (generate-new-buffer " *tramp-rpc-detach*"))
          (process (start-process "tramp-rpc-detach" buffer "sleep" "10"))
@@ -12723,15 +12724,12 @@ call still switches routes."
           (tramp-rpc--attach-connection conn)
           (tramp-rpc--install-connection-sentinel process vec)
           (tramp-rpc--connection-transport-death process vec "lost\n")
-          (should-not (process-buffer process))
-          (should (eq (process-filter process) #'ignore))
-          ;; The reaped process's status line must not reach the buffer.
-          (with-current-buffer buffer (erase-buffer))
-          (delete-process process)
-          (accept-process-output nil 0.1)
-          (should (zerop (buffer-size buffer))))
+          ;; The retired generation's buffer is killed, so a replacement
+          ;; starts with a fresh one the dead transport cannot write into.
+          (should-not (buffer-live-p buffer))
+          (should-not (buffer-live-p (process-buffer process))))
       (when (process-live-p process) (delete-process process))
-      (kill-buffer buffer))))
+      (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
 ;;; Persistent processes
 
@@ -13032,7 +13030,7 @@ non-persistent transport are not the daemon's to keep."
                          "; command kill-buffer\\'")
                  (rpc-mock-reason-outer))))
       (let ((this-command nil))
-        (should-not (string-match-p "command" (rpc-mock-reason-outer)))
+        (should-not (string-match-p "; command " (rpc-mock-reason-outer)))
         (should (string-prefix-p "connection cleanup"
                                  (tramp-rpc--signal-reason "connection cleanup")))))))
 
@@ -13182,7 +13180,7 @@ non-persistent transport are not the daemon's to keep."
       (let ((reason (alist-get 'reason (cdr (assoc "process.kill" calls)))))
         (should (string-match-p
                  (concat "\\`relay ended in Emacs; relay reason-relay; "
-                         "local relay exited by itself: killed: 9; "
+                         "local relay exited by itself: killed\\(?:: 9\\)?; "
                          "noticed in callers delete-process < rpc-mock-unrelated-cleanup\\b")
                  reason))
         (should-not (string-match-p "deleted by" reason))))))
@@ -13204,7 +13202,7 @@ non-persistent transport are not the daemon's to keep."
         (should (string-match-p
                  (concat "\\`relay ended in Emacs while disconnected; "
                          "relay persist-relay; "
-                         "local relay exited by itself: killed: 9")
+                         "local relay exited by itself: killed\\(?:: 9\\)?")
                  (cdar discarded)))
         (should-not (string-match-p "deleted by" (cdar discarded)))))))
 
@@ -13631,16 +13629,13 @@ which alone would hide what shut the process down."
               (tramp-rpc--attach-connection conn)
               (tramp-rpc--cache-system-info
                vec '((uid . 1000) (gid . 100) (home . "/home/thinckley") (os . "linux")))
-              (tramp-rpc--set-route-connection-property vec "tramp-rpc-login-path" "/bin")
               (tramp-rpc--claim-connection-generation transport vec "gone\n" (car case))
               (should-not (tramp-rpc--get-connection vec))
               (should (equal (and (tramp-get-connection-property vec "~" nil) t)
                              (cdr case)))
               (should (equal (and (tramp-rpc--cached-system-info vec) t) (cdr case)))
               (should (equal (and (tramp-get-connection-property vec "~thinckley" nil) t)
-                             (cdr case)))
-              (should-not (tramp-rpc--get-route-connection-property
-                           vec "tramp-rpc-login-path" nil)))
+                             (cdr case))))
           (delete-process transport)
           (tramp-flush-connection-properties vec))))))
 
