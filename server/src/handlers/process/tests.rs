@@ -199,6 +199,56 @@ async fn cleanup_reports_signal_failure_and_retains_managed_process() {
 }
 
 #[tokio::test]
+async fn push_read_failure_retains_process_when_termination_fails() {
+    let _test_lock = test_process_map_lock().await;
+    for pty in [false, true] {
+        let pid = if pty {
+            let start = start_pty(
+                crate::msgpack_map! { "cmd" => "sleep", "args" => vec![Value::from("30")] },
+            )
+            .await
+            .expect("start pty");
+            start
+                .as_map()
+                .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("pid")))
+                .and_then(|(_, v)| v.as_u64())
+                .expect("pty pid") as u32
+        } else {
+            start_pipe_process("sleep 30").await
+        };
+        if let Some(managed) = registry().lock().get_mut(&pid) {
+            managed.delivery = Delivery::Pushing(push::OutputPush::noop());
+        }
+
+        // Use EIO rather than EPERM: on macOS, EPERM from a process-group
+        // signal falls back to signalling the PTY leader directly.
+        set_test_process_group_signal_error(Some(libc::EIO));
+        push::handle_push_read_failure(pid, pty).await;
+        set_test_process_group_signal_error(None);
+
+        let retained = registry()
+            .lock()
+            .get(&pid)
+            .map(|m| matches!(m.delivery, Delivery::Pushing(_)));
+        assert_eq!(retained, Some(true), "pty={pty}");
+
+        let os_pid = registry()
+            .lock()
+            .get(&pid)
+            .map(|m| m.child_pid)
+            .expect("retained child pid");
+        signal_process_group(os_pid, libc::SIGKILL).expect("kill retained child");
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while registry().lock().contains_key(&pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(observed.is_ok(), "exit observer missed exit for pty={pty}");
+    }
+}
+
+#[tokio::test]
 async fn removed_unreaped_pipe_process_is_reaped_in_background() {
     let _test_lock = test_process_map_lock().await;
     let pid = start_pipe_process("sleep 30").await;
@@ -536,7 +586,7 @@ async fn pipe_streams_at_eof(pid: u32) -> bool {
 async fn remove_pipe_process(pid: u32) {
     let managed = registry().lock().remove(&pid);
     if let Some(mut managed) = managed
-        && managed.exit_status.is_none()
+        && managed.observed_exit().is_none()
         && let Some(pipe) = managed.as_pipe_mut()
     {
         let _ = pipe.child.start_kill();
@@ -970,7 +1020,7 @@ async fn pipe_sigkill_publishes_status_for_in_flight_read_after_removal() {
         let managed = processes.get(&pid).expect("managed pipe process");
         (
             managed.as_pipe().expect("pipe backend").stdout.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     let stdout_guard = stdout.lock().await;
@@ -1265,9 +1315,12 @@ async fn failed_pty_teardown_keeps_pty_usable_and_retryable() {
             let processes = registry().lock();
             let managed = processes.get(&pid).expect("terminal PTY entry");
             let pty = managed.as_pty().expect("PTY backend");
-            assert!(!managed.terminating, "a failed teardown can be retried");
+            assert!(!managed.in_teardown(), "a failed teardown can be retried");
             assert!(!pty.io.is_closed(), "the undelivered signal reopens I/O");
-            assert!(managed.output_push.is_some(), "output keeps being pushed");
+            assert!(
+                matches!(managed.delivery, Delivery::Pushing(_)),
+                "output keeps being pushed"
+            );
         }
         close_pty(Value::Map(vec![(
             Value::String("pid".into()),
@@ -1444,18 +1497,10 @@ async fn pty_removal_reports_exit_notification_ownership() {
             .expect("start PTY");
     let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
 
-    assert!(
-        terminate_pty_process(pid, libc::SIGKILL, false, true)
-            .await
-            .unwrap()
-    );
+    assert!(terminate_pty_process(pid, Termination::Kill).await.unwrap());
     // A push task may already have removed and reported this process by the
     // time kill_pty finishes stopping it.  Removal must not claim a second exit.
-    assert!(
-        !terminate_pty_process(pid, libc::SIGKILL, false, true)
-            .await
-            .unwrap()
-    );
+    assert!(!terminate_pty_process(pid, Termination::Kill).await.unwrap());
     assert_eq!(
         close_pty(crate::msgpack_map! { "pid" => pid })
             .await
@@ -1483,7 +1528,7 @@ async fn pty_sigkill_publishes_status_for_in_flight_read_after_removal() {
         (
             managed.lifecycle.clone(),
             managed.as_pty().expect("PTY backend").io.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     let lifecycle_guard = lifecycle.lock().await;
@@ -1588,7 +1633,7 @@ async fn pty_foreground_signals_interrupt_jobs_without_retiring_shell() {
         .unwrap();
         let output = pty_output_until(pid, b"after").await;
         let shell_usable = registry().lock().get(&pid).is_some_and(|managed| {
-            !managed.terminating && !managed.as_pty().is_some_and(|pty| pty.io.is_closed())
+            !managed.in_teardown() && !managed.as_pty().is_some_and(|pty| pty.io.is_closed())
         });
         close_pty(crate::msgpack_map! { "pid" => pid })
             .await
@@ -1614,7 +1659,7 @@ async fn pty_foreground_unless_leader_skips_idle_shell() {
             "import signal,time; signal.signal(signal.SIGINT,lambda *_: print('interrupted')); print('ready'); time.sleep(30)".into()]),
     }).await.unwrap();
     let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
-    let ready = pty_output_until(pid, b"ready").await;
+    let ready = pty_output_until(pid, b"ready\n").await;
     kill_pty(crate::msgpack_map! {
         "pid" => pid, "signal" => libc::SIGINT, "group" => "foreground_unless_leader",
     })
@@ -1654,7 +1699,7 @@ async fn pty_sigkill_releases_registry_and_publishes_status() {
         .await
         .expect("start PTY");
         let pid = map_get(&start, "pid").and_then(Value::as_u64).unwrap() as u32;
-        let shared = Arc::clone(&registry().lock().get(&pid).unwrap().shared_exit_status);
+        let shared = Arc::clone(&registry().lock().get(&pid).unwrap().exit_status);
         if pushing {
             start_output_push(pid).await;
         }
@@ -1899,7 +1944,7 @@ async fn cleanup_kills_pty_descendants_after_status_reaps_direct_child() {
         registry()
             .lock()
             .get(&pid)
-            .and_then(|managed| managed.exit_status)
+            .and_then(|managed| managed.observed_exit())
             .is_some(),
         "direct PTY child should be reaped before cleanup"
     );
@@ -2418,10 +2463,8 @@ async fn pty_read_close_race_does_not_leak_duplicated_fds() {
             ManagedProcess {
                 child_pid: 0,
                 lifecycle: lifecycle.clone(),
-                exit_status: None,
-                shared_exit_status: Arc::new(StdMutex::new(None)),
-                output_push: None,
-                terminating: false,
+                exit_status: Arc::new(StdMutex::new(None)),
+                delivery: Delivery::Idle,
                 backend: ProcessBackend::Pty(PtyBackend {
                     async_fd: shared_fd,
                     io: Arc::new(PtyIoState {
@@ -2814,8 +2857,8 @@ async fn pipe_terminating_flag_rolls_back_on_signal_failure() {
             .get(&pid)
             .expect("pipe entry retained after EPERM");
         assert!(
-            !managed.terminating,
-            "failed SIGKILL must roll back terminating flag"
+            !managed.in_teardown(),
+            "failed SIGKILL must hand the process back"
         );
     }
 
@@ -2838,13 +2881,13 @@ async fn pipe_terminate_sigkill_is_idempotent() {
 
     // Only the call that terminated the process owns its exit notification.
     assert!(
-        terminate_pipe_process(pid, libc::SIGKILL, false)
+        terminate_pipe_process(pid, Termination::Kill)
             .await
             .expect("first SIGKILL")
     );
     assert!(!registry().lock().contains_key(&pid));
     assert!(
-        !terminate_pipe_process(pid, libc::SIGKILL, false)
+        !terminate_pipe_process(pid, Termination::Kill)
             .await
             .expect("second SIGKILL must be idempotent")
     );

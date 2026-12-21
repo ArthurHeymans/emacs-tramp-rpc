@@ -33,9 +33,13 @@ That will interfere with the users configuration
 
 Always use `emacs -Q --batch --eval <lisp commands>`
 
-When testing updates to the rust server, always copy it to a temporary location and set `tramp-rpc-deploy-remote-directory` to the temporary path so that testing does not interfere with existing sessions. Use `scripts/build-all.sh` to rebuild the server binary. Then SCP it to a new location and set the variable.
+Always test changes to the code.  `cargo xtask verify`, run from the repository root, is what CI runs; `cargo xtask verify --help` lists every step.
 
-Always test changes to the code.
+- Before pushing: `cargo xtask verify fast` (rustfmt, Clippy, version consistency, Rust tests, byte-compilation with warnings as errors, mock ERT suite).
+- No SSH needed: `cargo xtask verify full` adds linting, autoloads, multi-hop, and the suites against a local server process.
+- Over SSH: `TRAMP_RPC_TEST_HOST=<host> cargo xtask verify remote` and `cargo xtask chaos`.
+
+The SSH steps keep the server in a temporary directory on the host and use their own ControlMaster sockets, so they do not interfere with existing sessions.  `remote`, `stress-remote` and `upstream` let Emacs deploy the server there as it would for a user, so build one for the host first with `scripts/build-all.sh`; they fail if there is none newer than the sources.  The other steps rebuild the server themselves.  When testing a server by hand, do the same: copy it to a temporary location and set `tramp-rpc-deploy-remote-directory` to that path.
 
 ## Test quality
 
@@ -46,17 +50,6 @@ Always test changes to the code.
 - Keep mocks at external boundaries.  Do not duplicate the implementation in
   the expected result or add prerequisite skips for dependencies already required
   by the suite.  Keep skips for genuinely optional platform capabilities.
-
-## Test Example
-
-running all tests that start with `tramp-rpc-test` in tramp-rpc-tests.el
-```sh
-  emacs -Q --batch -l test/tramp-rpc-tests.el \
-    --eval '(add-to-list (quote load-path) "/path/to/msgpack")' \
-    --eval '(setq tramp-rpc-test-source "/path/to/tramp/source")' \
-    --eval '(setq tramp-rpc-test-host "remote-host")' \
-    --eval '(ert-run-tests-batch-and-exit "^tramp-rpc-test")'
-```
 
 ## Benchmark Example
 
@@ -70,23 +63,8 @@ running "file-exists" and "file-read" benchmarks with rpc
     --eval '(tramp-rpc-benchmark-run-subset (quote ("file-exists" "file-read")) (quote ("rpc")))'
 ```
 
-# Before pushing Rust changes
-After any changes to the rust source code, ALWAYS run `cargo fmt` and `cargo clippy` on the project. Fix any clippy or build warnings.
-
 # Before pushing Elisp changes
 
-Always byte-compile all `.el` files before pushing to catch cross-module reference errors that CI will fail on. The project uses `byte-compile-error-on-warn`, so any missing `declare-function` for cross-module calls will fail the build.
-
-Run:
-
-```bash
-rm -f lisp/*.elc && emacs -Q --batch \
-  --eval "(require 'package)" \
-  --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-  --eval "(package-initialize)" \
-  --eval "(setq byte-compile-error-on-warn t)" \
-  --eval "(push \"$(pwd)/lisp\" load-path)" \
-  -f batch-byte-compile lisp/*.el
-```
+The project byte-compiles with `byte-compile-error-on-warn`, so a missing `declare-function` for a cross-module call fails `cargo xtask verify byte-compile`.
 
 When adding a function in one module (e.g. `tramp-rpc.el`) and calling it from another (e.g. `tramp-rpc-process.el`), add a `declare-function` in the calling module. See the existing declarations at the top of each file for the pattern.

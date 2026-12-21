@@ -23,12 +23,7 @@
 ;; --------------
 ;; These tests must be run in a fresh Emacs without tramp-rpc loaded:
 ;;
-;;   emacs -Q --batch -l test/tramp-rpc-autoload-tests.el \
-;;         -f ert-run-tests-batch-and-exit
-;;
-;; Or use the provided test runner:
-;;
-;;   ./test/run-autoload-tests.sh
+;;   cargo xtask verify autoload
 
 ;;; Code:
 

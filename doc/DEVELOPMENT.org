@@ -103,41 +103,74 @@ cargo test rpc_methods_doc_is_up_to_date
 
 * Testing
 
-** Pinned Dependencies via Nix
+** One Entry Point
 
-The ~elisp~ dev shell provides Emacs and the pinned TRAMP, ~msgpack~, and ~package-lint~ versions used by CI:
-
-#+begin_src bash
-nix develop .#elisp -c ./test/run-tests.sh --mock
-nix develop .#elisp -c sh -c \
-  'rm -f lisp/*.elc && emacs -Q --batch --eval "(setq byte-compile-error-on-warn t)" -L lisp -f batch-byte-compile lisp/*.el'
-#+end_src
-
-** Running Test Suites
+~cargo xtask verify~, run from the repository root, is what CI runs. Name steps or a tier; ~cargo xtask verify --help~ lists them all.
 
 #+begin_src bash
-# Pure-Elisp protocol tests (no server or SSH needed)
-./test/run-tests.sh --protocol
+# Formatting, Clippy, version consistency, Rust tests, byte-compilation, mock ERT suite
+cargo xtask verify fast
 
-# Mock + direct server integration tests (no SSH needed)
-./test/run-tests.sh --mock
+# fast, then linting, autoloads, multi-hop, and the suites against a local server process
+cargo xtask verify full
 
-# Full remote suite over SSH
-TRAMP_RPC_TEST_HOST=your-remote-host ./test/run-tests.sh --remote
+# Single steps, in the order given
+cargo xtask verify byte-compile mock
 #+end_src
+
+Steps that run a server themselves rebuild ~target/release/tramp-rpc-server~ first; pass ~--no-build~ to test the binary that is already there.
+
+** Dependencies
+
+Emacs finds TRAMP and ~msgpack~ as installed packages unless ~TRAMP_SOURCE~ or ~MSGPACK_SOURCE~ name a source directory, which then wins over an installed copy. These and the other settings below may also be written as ~KEY=value~ lines in ~.config.local~; the environment takes precedence.
+
+The ~elisp~ dev shell provides Emacs, a Rust toolchain, and the pinned TRAMP, ~msgpack~, and ~package-lint~ versions used by CI:
+
+#+begin_src bash
+nix develop .#elisp -c cargo xtask verify fast
+#+end_src
+
+** Remote Suites
+
+The suites over SSH keep the server under test in a temporary directory on ~TRAMP_RPC_TEST_HOST~ (default ~localhost~) and use their own SSH ControlMaster sockets, so they do not disturb sessions already connected to that host.
+
+~remote~, ~stress-remote~ and ~upstream~ let Emacs deploy the server into that directory the way it does for a user, picking the artifact for the host's architecture. Build it first; the run fails if none is newer than the server sources. ~chaos~ uploads ~target/release/tramp-rpc-server~ instead, which must therefore run on the test host.
+
+#+begin_src bash
+# Build the server Emacs deploys (see the script for other targets)
+./scripts/build-all.sh
+
+# Full remote suite
+TRAMP_RPC_TEST_HOST=your-remote-host cargo xtask verify remote
+
+# Upstream tramp-tests.el from a TRAMP checkout
+TRAMP_TEST_SOURCE=~/src/tramp cargo xtask verify upstream
+
+# Randomized process lifecycles behind a relay that tears and delays frames
+cargo xtask chaos --seeds 40
+#+end_src
+
+** Magit & Majutsu Suites
+
+Real Magit and Majutsu sessions over SSH in disposable repositories; Majutsu needs ~jj~ on the test host. Like ~chaos~, they upload ~target/release/tramp-rpc-server~. A skipped test counts as a failure.
+
+#+begin_src bash
+cargo xtask verify magit
+cargo xtask verify majutsu
+#+end_src
+
+Both use the installed front end. Setting ~MAGIT_SOURCE~ (for ~magit~) or ~MAJUTSU_SOURCE~ (for ~majutsu~) to a checkout instead takes every dependency from source directories: list the remaining ones, colon-separated, in ~MAGIT_DEPENDENCY_DIRS~ or ~MAJUTSU_DEPENDENCY_DIRS~. ~TRAMP_RPC_MAGIT_TEST_SELECTOR~ and ~TRAMP_RPC_MAJUTSU_TEST_SELECTOR~ narrow the run to an ERT regexp.
 
 ** Kernel Access & ACL Tests
 
-Compare native Emacs access predicates and ~access-file~ against an isolated server copy (Linux or macOS):
+Compare native Emacs access predicates and ~access-file~ against a private copy of the server (Linux or macOS):
 
 #+begin_src bash
-TRAMP_RPC_ACCESS_TEST_SERVER=/path/to/isolated/tramp-rpc-server \
-  emacs -Q --batch -L lisp -l test/run-access-tests.el
+cargo xtask verify access
 #+end_src
 
 On Linux, also verify real named-user/group ACL grants, masks, directory search, missing-target writability, and cache invalidation (requires ~unshare~, ~newuidmap~, ~newgidmap~, ~setpriv~, ~setfacl~, and an ACL-capable filesystem):
 
 #+begin_src bash
-TRAMP_RPC_ACCESS_TEST_SERVER=/path/to/rebuilt/tramp-rpc-server \
-  test/run-access-acl-tests.sh
+cargo xtask verify acl
 #+end_src

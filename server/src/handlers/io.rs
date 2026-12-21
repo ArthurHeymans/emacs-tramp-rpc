@@ -3,7 +3,7 @@
 //! File I/O operations
 
 use crate::msgpack_map;
-use crate::protocol::{RpcError, RpcPath, from_value};
+use crate::protocol::{RpcError, RpcPath, parse_params};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -39,7 +39,7 @@ pub async fn read(params: Value) -> HandlerResult {
         include_meta: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params
         .length
@@ -250,7 +250,28 @@ pub async fn write(params: Value) -> HandlerResult {
         return_stat: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
+
+    enum WriteMode {
+        CreateNew { append: bool },
+        Append,
+        AtOffset { offset: u64, create_new: bool },
+        Truncate,
+    }
+
+    let write_mode = match (params.mustbenew, params.append, params.offset) {
+        (_, true, Some(_)) => {
+            return Err(RpcError::invalid_params(
+                "append and offset cannot both be specified",
+            ));
+        }
+        (true, append, None) => WriteMode::CreateNew { append },
+        (false, true, None) => WriteMode::Append,
+        // Seeking past EOF then writing is the sparse, zero-filled behavior
+        // Emacs expects for an integer `write-region' offset.
+        (create_new, false, Some(offset)) => WriteMode::AtOffset { offset, create_new },
+        (false, false, None) => WriteMode::Truncate,
+    };
 
     super::run_blocking("File write", move || {
         let path = params.path.resolve_sync();
@@ -263,26 +284,34 @@ pub async fn write(params: Value) -> HandlerResult {
         };
 
         let mut options = std::fs::OpenOptions::new();
-        if params.mustbenew {
-            options.write(true).create_new(true);
-            if params.append {
-                options.append(true);
+        let seek_offset = match write_mode {
+            WriteMode::CreateNew { append } => {
+                options.write(true).create_new(true).append(append);
+                None
             }
-        } else if params.append {
-            options.append(true).create(true);
-        } else if params.offset.is_some() {
-            // Seeking past EOF then writing is the sparse, zero-filled behavior
-            // Emacs expects for an integer `write-region' offset.
-            options.write(true).create(true);
-        } else {
-            options.write(true).create(true).truncate(true);
-        }
+            WriteMode::Append => {
+                options.append(true).create(true);
+                None
+            }
+            WriteMode::AtOffset { offset, create_new } => {
+                if create_new {
+                    options.write(true).create_new(true);
+                } else {
+                    options.write(true).create(true);
+                }
+                Some(offset)
+            }
+            WriteMode::Truncate => {
+                options.write(true).create(true).truncate(true);
+                None
+            }
+        };
 
         let mut file = options
             .open(&path)
             .map_err(|e| map_io_error(e, &path_str))?;
 
-        if let Some(offset) = params.offset {
+        if let Some(offset) = seek_offset {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| map_io_error(e, &path_str))?;
         }
@@ -322,9 +351,6 @@ pub async fn copy(params: Value) -> HandlerResult {
     struct Params {
         src: RpcPath,
         dest: RpcPath,
-        /// Public protocol alias for preserving both permissions and timestamps.
-        #[serde(default)]
-        preserve: bool,
         /// Preserve permission bits without forcing timestamp preservation.
         #[serde(default)]
         preserve_permissions: bool,
@@ -347,10 +373,10 @@ pub async fn copy(params: Value) -> HandlerResult {
         merge_existing_directories: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let options = CopyOptions {
-        preserve_permissions: params.preserve || params.preserve_permissions,
-        preserve_times: params.preserve || params.preserve_times,
+        preserve_permissions: params.preserve_permissions,
+        preserve_times: params.preserve_times,
         overwrite: params.overwrite,
         merge_existing_directories: params.merge_existing_directories,
     };
@@ -762,7 +788,7 @@ pub async fn rename(params: Value) -> HandlerResult {
         overwrite: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let src = params.src.resolve().await?;
     let dest = params.dest.resolve().await?;
@@ -798,7 +824,7 @@ pub async fn delete(params: Value) -> HandlerResult {
         force: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -823,7 +849,7 @@ pub async fn set_modes(params: Value) -> HandlerResult {
         nofollow: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -859,7 +885,7 @@ pub async fn set_times(params: Value) -> HandlerResult {
         nofollow: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
@@ -897,7 +923,7 @@ pub async fn make_symlink(params: Value) -> HandlerResult {
         link_path: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let target = params.target.resolve().await?;
     let link_path = params.link_path.resolve().await?;
@@ -934,7 +960,7 @@ pub async fn make_hardlink(params: Value) -> HandlerResult {
         dest: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let src = params.src.resolve().await?;
     let dest = params.dest.resolve().await?;
@@ -958,7 +984,7 @@ pub async fn chown(params: Value) -> HandlerResult {
         gid: i32,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     let uid = chown_id(params.uid, "uid")?;
@@ -2177,5 +2203,21 @@ mod tests {
             .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("os_errno")))
             .and_then(|(_, v)| v.as_i64());
         assert_eq!(errno, Some(i64::from(libc::EISDIR)));
+    }
+
+    #[tokio::test]
+    async fn write_rejects_append_with_offset() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let path = tmp.path().join("conflict");
+        let err = write(msgpack_map! {
+            "path" => path_value(&path),
+            "content" => Value::Binary(b"hi".to_vec()),
+            "append" => true,
+            "offset" => 1u64,
+        })
+        .await
+        .expect_err("append and offset must be mutually exclusive");
+        assert_eq!(err.code, RpcError::INVALID_PARAMS);
+        assert!(!path.exists());
     }
 }

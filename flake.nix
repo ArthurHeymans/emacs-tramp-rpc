@@ -74,6 +74,11 @@
                     package = arch.callPackage ./default.nix { };
                     system = arch.stdenv.hostPlatform.system;
                   }) archs,
+                  # Emacs 31.1 and later bundle a new enough Tramp.  Emacs 32
+                  # also dropped tramp-archive.el, and the pinned snapshot
+                  # below fails to native-compile against it (#396).
+                  useBuiltinTramp ? lib.versionAtLeast emacs.version "31.1",
+                  emacs,
                   lib,
                   melpaBuild,
                   msgpack,
@@ -113,10 +118,11 @@
                     install -m755 -D ${server.package}/bin/tramp-rpc-server $out/share/emacs/site-lisp/elpa/${pname}-${version}/binaries/${server.system}/tramp-rpc-server
                   '') serverPackages;
 
-                  packageRequires = [
-                    trampForTrampRpc
-                    msgpack
-                  ];
+                  packageRequires = lib.optional (!useBuiltinTramp) trampForTrampRpc ++ [ msgpack ];
+
+                  # CI tests older Emacs too, so it needs this TRAMP even
+                  # when the package itself uses the bundled one.
+                  passthru.pinnedTramp = trampForTrampRpc;
                 }
               ) { };
             }
@@ -137,9 +143,22 @@
           ci-elisp-dependencies = pkgs.symlinkJoin {
             name = "tramp-rpc-ci-elisp-dependencies";
             paths = lib.unique (
-              epkgs.tramp-rpc.packageRequires ++ [ epkgs.package-lint ] ++ epkgs.package-lint.packageRequires
+              [ epkgs.tramp-rpc.pinnedTramp ]
+              ++ epkgs.tramp-rpc.packageRequires
+              ++ [ epkgs.package-lint ]
+              ++ epkgs.package-lint.packageRequires
             );
           };
+          # Magit for the real-Magit suite only: the other jobs must keep
+          # compiling and testing the integration without Magit installed.
+          ci-magit-dependencies =
+            let
+              withRequires = packages: lib.concatMap (p: [ p ] ++ withRequires (p.packageRequires or [ ])) packages;
+            in
+            pkgs.symlinkJoin {
+              name = "tramp-rpc-ci-magit-dependencies";
+              paths = lib.unique (withRequires [ epkgs.magit ]);
+            };
         }
       );
 
@@ -286,16 +305,22 @@
         // {
           # Emacs plus the pinned Elisp dependencies (TRAMP, msgpack,
           # package-lint) used by CI, without installing anything into
-          # ~/.emacs.d.  `nix develop .#elisp -c ./test/run-tests.sh --mock'
+          # ~/.emacs.d.  `nix develop .#elisp -c cargo xtask verify fast'
           elisp =
             let
               deps = self.packages.${system}.ci-elisp-dependencies;
             in
             pkgs.mkShell {
-              packages = [ pkgs.emacs ];
+              packages = [
+                pkgs.emacs
+                pkgs.cargo
+                pkgs.rustc
+                pkgs.clippy
+                pkgs.rustfmt
+              ];
               shellHook = ''
                 elpa=${deps}/share/emacs/site-lisp/elpa
-                # Picked up by test/run-tests.sh.
+                # Picked up by `cargo xtask verify'.
                 export TRAMP_SOURCE="$(echo "$elpa"/tramp-[0-9]*)"
                 export MSGPACK_SOURCE="$(echo "$elpa"/msgpack-[0-9]*)"
                 # Plain `emacs -Q --batch' (byte-compile, ERT) sees the

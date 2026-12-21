@@ -3,8 +3,8 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Add Majutsu and its dependencies to load-path.  Live tests additionally
-;; require TRAMP_RPC_TEST_SERVER (a disposable remote binary) and SSH access
+;; Run with `cargo xtask verify majutsu', which sets up what the live tests
+;; require: TRAMP_RPC_TEST_SERVER (a disposable remote binary) and SSH access
 ;; to TRAMP_RPC_TEST_HOST (default localhost).
 
 ;;; Code:
@@ -49,11 +49,11 @@
                        (should (eq connection 'generation)))
                      (push commands calls)
                      (mapcar (lambda (command)
-                               (cons (alist-get 'key command)
-                                     `((exit_code . 0)
-                                       (stdout . ,(if (equal (alist-get 'key command) "operation")
-                                                      operation "OUT"))
-                                       (stderr . "WARN"))))
+                               `((key . ,(alist-get 'key command))
+                                 (result . ((exit_code . 0)
+                                            (stdout . ,(if (equal (alist-get 'key command) "operation")
+                                                           operation "OUT"))
+                                            (stderr . "WARN")))))
                              (append commands nil))))))
 	(tramp-rpc-majutsu--prefetch))
       (should (= 2 (length calls)))
@@ -86,11 +86,11 @@
                  (lambda (_vec _method params &optional _connection)
                    (push (alist-get 'env params) environments)
                    (mapcar (lambda (command)
-                             (cons (alist-get 'key command)
-                                   `((exit_code . 0)
-                                     (stdout . ,(if (equal (alist-get 'key command) "operation")
-                                                    operation "OUT"))
-                                     (stderr . ""))))
+                             `((key . ,(alist-get 'key command))
+                               (result . ((exit_code . 0)
+                                          (stdout . ,(if (equal (alist-get 'key command) "operation")
+                                                         operation "OUT"))
+                                          (stderr . "")))))
                            (append (alist-get 'commands params) nil)))))
 	(tramp-rpc-majutsu--prefetch))
       (should (= 3 (length environments)))

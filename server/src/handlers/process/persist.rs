@@ -470,10 +470,9 @@ pub async fn reattach(params: Value) -> HandlerResult {
         for pid in reattached_pids {
             if let Some(managed) = processes.get_mut(&pid)
                 && managed.is_pipe()
-                && !managed.terminating
-                && managed.output_push.is_none()
+                && matches!(managed.delivery, super::Delivery::Idle)
             {
-                managed.output_push = Some(super::push::new_pipe_push(pid));
+                managed.delivery = super::Delivery::Pushing(managed.backend.push_output(pid));
             }
         }
     }

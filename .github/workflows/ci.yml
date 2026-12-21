@@ -23,12 +23,16 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
+        with:
+          # cache-nix-action cannot merge store DBs from 3.25.0 and later:
+          # https://github.com/nix-community/cache-nix-action/issues/372
+          source-tag: v3.24.5
 
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-v4-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-v4-${{ runner.os }}-
+          primary-key: nix-v6-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: nix-v6-${{ runner.os }}-
           gc-max-store-size-linux: 8589934592
 
       - name: Build Linux CI dev shells
@@ -45,7 +49,7 @@ jobs:
           nix develop .#elisp --command emacs -Q --batch \
             --eval "(require 'tramp)" --eval "(require 'msgpack)" \
             --eval "(require 'package-lint)"
-          nix develop .#elisp --command ./test/run-autoload-tests.sh
+          nix develop .#elisp --command cargo xtask verify autoload
 
       - name: Test Nix Emacs package
         run: nix build .#checks.x86_64-linux.emacs-package
@@ -116,21 +120,23 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+      - name: Check formatting and version consistency
+        run: cargo xtask verify fmt versions
 
-      - name: Check version consistency
-        run: |
-          CARGO_VERSION=$(grep -oP '^version = "\K[^"]+' Cargo.toml)
-          ELISP_VERSION=$(grep -oP '^;; Version: \K.*' lisp/tramp-rpc.el)
-          DEPLOY_VERSION=$(grep -oP 'tramp-rpc-deploy-version "\K[^"]+' lisp/tramp-rpc-deploy.el)
-          echo "Cargo.toml:           $CARGO_VERSION"
-          echo "lisp/tramp-rpc.el:    $ELISP_VERSION"
-          echo "tramp-rpc-deploy.el:  $DEPLOY_VERSION"
-          if [ "$CARGO_VERSION" != "$ELISP_VERSION" ] || [ "$CARGO_VERSION" != "$DEPLOY_VERSION" ]; then
-            echo "::error::Version mismatch between Cargo.toml, lisp/tramp-rpc.el and lisp/tramp-rpc-deploy.el"
-            exit 1
-          fi
+  clippy:
+    name: Rust Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo xtask verify clippy
 
   elisp:
     name: Emacs Lisp (${{ matrix.emacs_label }})
@@ -156,29 +162,8 @@ jobs:
       - name: Install pinned dependencies
         run: bash scripts/install-ci-dependencies.sh
 
-      - name: Byte-compile each module in isolation
-        run: |
-          # package-initialize loads dependency autoloads, and compiling modules
-          # together carries definitions into later files.  Neither should hide
-          # a missing require in the module under test.
-          for file in lisp/*.el; do
-            rm -f lisp/*.elc
-            emacs -Q --batch \
-              --eval '(let ((dir (expand-file-name "elpa" user-emacs-directory))) (dolist (entry (directory-files dir t "^[^.]")) (when (file-directory-p entry) (push entry load-path))))' \
-              --eval '(setq byte-compile-error-on-warn t byte-compile-warnings t load-prefer-newer t)' \
-              -L lisp -f batch-byte-compile "$file"
-          done
-
       - name: Byte-compile
-        run: |
-          rm -f lisp/*.elc
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            --eval "(setq byte-compile-error-on-warn t byte-compile-warnings t load-prefer-newer t)" \
-            --eval "(push \"$(pwd)/lisp\" load-path)" \
-            -f batch-byte-compile lisp/*.el
+        run: cargo xtask verify byte-compile
 
       - name: Test native-compiled unload
         if: matrix.emacs_version == 'release-snapshot'
@@ -191,57 +176,11 @@ jobs:
               -l test/tramp-rpc-native-unload-tests.el \
               --eval "(ert-run-tests-batch-and-exit \"^tramp-rpc-native-unload-test-\")"
 
-      - name: Package lint
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(package-initialize)" \
-            --eval "(require 'package-lint)" \
-            --eval "(setq package-lint-main-file \"lisp/tramp-rpc.el\")" \
-            --eval "(setq package-lint-batch-fail-on-warnings t)" \
-            -f package-lint-batch-and-exit \
-            lisp/tramp-rpc.el \
-            lisp/tramp-rpc-advice.el \
-            lisp/tramp-rpc-cache.el \
-            lisp/tramp-rpc-connection.el \
-            lisp/tramp-rpc-deploy.el \
-            lisp/tramp-rpc-environment.el \
-            lisp/tramp-rpc-hops.el \
-            lisp/tramp-rpc-magit.el \
-            lisp/tramp-rpc-notify.el \
-            lisp/tramp-rpc-process.el \
-            lisp/tramp-rpc-protocol.el \
-            lisp/tramp-rpc-transport.el \
-            lisp/tramp-rpc-majutsu.el
+      - name: Lint
+        run: cargo xtask verify lint
 
-      - name: Check documentation strings
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'checkdoc)" \
-            --eval "(setq checkdoc-autofix-flag 'never)" \
-            --eval "(setq checkdoc-create-error-function (lambda (text start _end &optional _unfixable) (error \"%s:%d: checkdoc: %s\" buffer-file-name (line-number-at-pos start) text)))" \
-            --eval "(dolist (file command-line-args-left) (checkdoc-file file))" \
-            lisp/tramp-rpc.el \
-            lisp/tramp-rpc-advice.el \
-            lisp/tramp-rpc-cache.el \
-            lisp/tramp-rpc-connection.el \
-            lisp/tramp-rpc-deploy.el \
-            lisp/tramp-rpc-environment.el \
-            lisp/tramp-rpc-hops.el \
-            lisp/tramp-rpc-magit.el \
-            lisp/tramp-rpc-notify.el \
-            lisp/tramp-rpc-process.el \
-            lisp/tramp-rpc-protocol.el \
-            lisp/tramp-rpc-transport.el \
-            lisp/tramp-rpc-majutsu.el
-
-      - name: Check function declarations
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(package-initialize)" \
-            --eval "(require 'check-declare)" \
-            --eval "(kill-emacs (if (check-declare-directory \"lisp\") 1 0))"
+      - name: Test the verification runner
+        run: cargo test --manifest-path xtask/Cargo.toml --locked
 
   test-autoload:
     name: Autoload Tests (${{ matrix.emacs_label }})
@@ -269,7 +208,7 @@ jobs:
         run: bash scripts/install-ci-dependencies.sh
 
       - name: Run autoload tests
-        run: ./test/run-autoload-tests.sh
+        run: cargo xtask verify autoload
 
   test-mock:
     name: Mock Tests (${{ matrix.emacs_label }})
@@ -297,14 +236,7 @@ jobs:
         run: bash scripts/install-ci-dependencies.sh
 
       - name: Run mock tests
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            --eval "(setq debug-on-error t)" \
-            -l test/tramp-rpc-mock-tests.el \
-            --eval "(tramp-rpc-mock-test--run-guarded '(and \"^tramp-rpc-mock-test\" (not (tag :multi-hop)) (not (tag :server))))"
+        run: cargo xtask verify mock
 
   test-multi-hop:
     name: Multi-Hop Tests (${{ matrix.emacs_label }})
@@ -332,21 +264,28 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/emacsmirror/tramp.git ~/src/tramp
           echo "Tramp commit: $(git -C ~/src/tramp rev-parse HEAD)"
+          # Generate trampver.el from the autoconf template.  The git
+          # repo only ships trampver.el.in; without a generated
+          # trampver.el Emacs falls back to its bundled copy whose
+          # version string is too old for tramp-rpc.
+          VERSION=$(grep -oP 'AC_INIT\(\[Tramp\],\s*\[\K[^\]]+' ~/src/tramp/configure.ac)
+          echo "Upstream Tramp version: $VERSION"
+          sed -e "s/@PACKAGE_VERSION@/$VERSION/g" \
+              -e "s/@PACKAGE_BUGREPORT@/tramp-devel@gnu.org/g" \
+              -e "s/@EMACS_REQUIRED_VERSION@/28.1/g" \
+              -e 's|@PACKAGE_URL@|https://www.gnu.org/software/tramp/|g' \
+              -e 's/@TRAMP_EMACS_VERSION_CHECK@/"ok"/g' \
+              -e 's/@configure_input@/Generated from trampver.el.in for CI/g' \
+              ~/src/tramp/lisp/trampver.el.in > ~/src/tramp/lisp/trampver.el
 
       - name: Install pinned dependencies
         run: bash scripts/install-ci-dependencies.sh
 
       - name: Run multi-hop tests
-        run: |
-          emacs -Q --batch \
-            -L lisp \
-            -L ~/src/tramp/lisp \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            --eval "(setq debug-on-error t)" \
-            -l test/tramp-rpc-mock-tests.el \
-            --eval "(tramp-rpc-mock-test--run-guarded '(tag :multi-hop))"
+        env:
+          # Hop routing leans on TRAMP internals; test it against upstream.
+          TRAMP_SOURCE: ~/src/tramp
+        run: cargo xtask verify multi-hop
 
   test-server:
     name: Server Integration Tests (${{ matrix.emacs_label }})
@@ -382,25 +321,22 @@ jobs:
       - name: Install pinned dependencies
         run: bash scripts/install-ci-dependencies.sh
 
-      - name: Run server integration tests
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            --eval "(setq debug-on-error t)" \
-            -l test/tramp-rpc-mock-tests.el \
-            --eval "(tramp-rpc-mock-test--run-guarded '(tag :server))"
+      - name: Run server integration and pushed-output stress tests
+        run: cargo xtask verify --no-build server stress
 
-      - name: Run pushed-output stress tests
+      - name: Allow unprivileged user namespaces with subordinate IDs
         run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            -l test/tramp-rpc-mock-tests.el \
-            -l test/tramp-rpc-stress-tests.el \
-            --eval "(tramp-rpc-mock-test--run-guarded \"^tramp-rpc-stress-test-\")"
+          sudo apt-get update
+          sudo apt-get install -y uidmap acl
+          # Ubuntu's AppArmor policy otherwise denies them to unshare.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if ! grep -q "^$USER:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 \
+              --add-subgids 100000-165535 "$USER"
+          fi
+
+      - name: Run POSIX ACL access tests
+        run: cargo xtask verify --no-build acl
 
   test-full-suite:
     name: Full Test Suite (with SSH) (${{ matrix.emacs_label }})
@@ -452,36 +388,76 @@ jobs:
           # Test SSH connection
           ssh localhost "echo 'SSH connection successful'"
 
-      - name: Deploy server to localhost
-        run: |
-          # Extract version from elisp source (single source of truth)
-          VERSION=$(grep -oP 'tramp-rpc-deploy-version "\K[^"]+' lisp/tramp-rpc-deploy.el)
-          echo "Deploying version: $VERSION"
-          mkdir -p ~/.cache/emacs/tramp-rpc
-          cp target/x86_64-unknown-linux-musl/release/tramp-rpc-server ~/.cache/emacs/tramp-rpc/tramp-rpc-server-${VERSION}
-
       - name: Install pinned dependencies
         run: bash scripts/install-ci-dependencies.sh
 
       - name: Run full test suite
         env:
           TRAMP_RPC_TEST_HOST: localhost
-        run: |
-          emacs -Q --batch \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(package-initialize)" \
-            --eval "(setq debug-on-error t)" \
-            --eval "(setq tramp-verbose 0)" \
-            -l test/tramp-rpc-tests.el \
-            --eval "(tramp-rpc-test--run-guarded \"^tramp-rpc-test\")"
+        run: cargo xtask verify remote
 
       - name: Run randomized process lifecycle tests
         env:
           TRAMP_RPC_TEST_HOST: localhost
+        run: cargo xtask chaos --no-build --seeds 40
+
+  test-magit:
+    name: Magit Tests (${{ matrix.emacs_label }})
+    runs-on: ubuntu-latest
+    needs: [rust-linux, elisp]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - emacs_version: "30.1"
+            emacs_label: "30.1"
+          - emacs_version: "release-snapshot"
+            emacs_label: "31 release snapshot"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Emacs
+        uses: purcell/setup-emacs@master
+        with:
+          version: ${{ matrix.emacs_version }}
+
+      - name: Download server binary
+        uses: actions/download-artifact@v8
+        with:
+          name: tramp-rpc-server-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/
+
+      - name: Make server executable
+        run: chmod +x target/x86_64-unknown-linux-musl/release/tramp-rpc-server
+
+      - name: Setup SSH for localhost
         run: |
-          scripts/chaos-test.sh --no-build --seeds 40 \
-            --server target/x86_64-unknown-linux-musl/release/tramp-rpc-server
+          # Generate SSH key
+          ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ""
+          # Add to authorized_keys
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          # Configure SSH
+          echo "Host localhost" >> ~/.ssh/config
+          echo "  StrictHostKeyChecking no" >> ~/.ssh/config
+          echo "  UserKnownHostsFile /dev/null" >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          # Increase MaxSessions for parallel async process tests
+          echo "MaxSessions 50" | sudo tee -a /etc/ssh/sshd_config
+          # Start SSH server
+          sudo service ssh restart || sudo service ssh start || true
+          # Test SSH connection
+          ssh localhost "echo 'SSH connection successful'"
+
+      - name: Install pinned dependencies
+        run: bash scripts/install-ci-dependencies.sh ci-magit-dependencies
+
+      - name: Run real Magit tests
+        env:
+          TRAMP_RPC_TEST_HOST: localhost
+        run: cargo xtask verify --no-build magit
 
   test-upstream-tramp:
     name: Upstream Tramp Tests (${{ matrix.emacs_label }})
@@ -562,25 +538,7 @@ jobs:
         env:
           TRAMP_RPC_TEST_HOST: localhost
           TRAMP_TEST_SOURCE: ~/src/tramp
-        run: |
-          # Exclude known unfixable tests:
-          #   :unstable: not recommended by upstream Tramp
-          #   tramp-test46-asynchronous-requests: upstream stress test is
-          #     timing-sensitive with tramp-rpc's RPC process relay in CI.
-          # Emacs 31.1.90 cannot infer tar-mode after stripping .gz (fixed
-          # upstream in 5bf385dad6e5). Set the mode explicitly in this test
-          # process so the archive write-region test can still run.
-          # Use the checkout's TRAMP, not the installed package's autoloads.
-          # Mixing them leaves tramp-autoloads loaded after unload on Emacs 30.
-          emacs -Q --batch \
-            -L lisp \
-            --eval "(require 'package)" \
-            --eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\") t)" \
-            --eval "(setq package-load-list '((tramp nil) all))" \
-            --eval "(package-initialize)" \
-            -l test/run-tramp-tests.el \
-            --eval '(when (equal emacs-version "31.1.90") (push (cons (rx ".tar.gz" eos) (function tar-mode)) auto-mode-alist))' \
-            --eval "(tramp-rpc-test-run-tests-batch-and-exit '(and (not (tag :unstable)) (not tramp-test46-asynchronous-requests)) t)"
+        run: cargo xtask verify upstream
 
       - name: Clone Emacs 31 tests
         if: matrix.emacs_version == 'release-snapshot'
@@ -648,12 +606,14 @@ jobs:
         rust-macos,
         rust-extra,
         format,
+        clippy,
         elisp,
         test-autoload,
         test-mock,
         test-multi-hop,
         test-server,
         test-full-suite,
+        test-magit,
         test-upstream-tramp,
       ]
     if: always()
@@ -666,24 +626,28 @@ jobs:
           echo "Rust macOS: ${{ needs.rust-macos.result }}"
           echo "Rust Extra: ${{ needs.rust-extra.result }}"
           echo "Rust Format: ${{ needs.format.result }}"
+          echo "Rust Clippy: ${{ needs.clippy.result }}"
           echo "Elisp: ${{ needs.elisp.result }}"
           echo "Autoload Tests: ${{ needs.test-autoload.result }}"
           echo "Mock Tests: ${{ needs.test-mock.result }}"
           echo "Multi-Hop Tests: ${{ needs.test-multi-hop.result }}"
           echo "Server Tests: ${{ needs.test-server.result }}"
           echo "Full Test Suite: ${{ needs.test-full-suite.result }}"
+          echo "Magit Tests: ${{ needs.test-magit.result }}"
           echo "Upstream Tramp and Emacs Remote Tests: ${{ needs.test-upstream-tramp.result }}"
 
           if [[ "${{ needs.rust-linux.result }}" != "success" ]] || \
              [[ "${{ needs.rust-macos.result }}" != "success" ]] || \
              [[ "${{ needs.rust-extra.result }}" != "success" ]] || \
              [[ "${{ needs.format.result }}" != "success" ]] || \
+             [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.elisp.result }}" != "success" ]] || \
              [[ "${{ needs.test-autoload.result }}" != "success" ]] || \
              [[ "${{ needs.test-mock.result }}" != "success" ]] || \
              [[ "${{ needs.test-multi-hop.result }}" != "success" ]] || \
              [[ "${{ needs.test-server.result }}" != "success" ]] || \
              [[ "${{ needs.test-full-suite.result }}" != "success" ]] || \
+             [[ "${{ needs.test-magit.result }}" != "success" ]] || \
              [[ "${{ needs.test-upstream-tramp.result }}" != "success" ]]; then
             echo "Some tests failed!"
             exit 1

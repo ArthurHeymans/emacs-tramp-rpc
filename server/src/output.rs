@@ -45,11 +45,7 @@ impl<W> FrameWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
-    /// Write a buffer that already starts with its 4-byte big-endian length
-    /// prefix (as produced by [`encode_framed`]).  The lock covers the entire
-    /// frame, including its flush.
-    pub async fn write_prefixed_frame(&self, framed_bytes: &[u8]) -> io::Result<()> {
-        debug_assert!(framed_bytes.len() >= 4);
+    async fn write_parts(&self, header: Option<&[u8]>, body: &[u8]) -> io::Result<()> {
         let mut closed = self.failure();
         let result = tokio::select! {
             biased;
@@ -58,7 +54,10 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             }
             result = async {
                 let mut writer = self.writer.lock().await;
-                writer.write_all(framed_bytes).await?;
+                if let Some(header) = header {
+                    writer.write_all(header).await?;
+                }
+                writer.write_all(body).await?;
                 writer.flush().await
             } => result,
         };
@@ -68,29 +67,21 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         result
     }
 
+    /// Write a buffer that already starts with its 4-byte big-endian length
+    /// prefix (as produced by [`encode_framed`]).  The lock covers the entire
+    /// frame, including its flush.
+    pub async fn write_prefixed_frame(&self, framed_bytes: &[u8]) -> io::Result<()> {
+        debug_assert!(framed_bytes.len() >= 4);
+        self.write_parts(None, framed_bytes).await
+    }
+
     /// The lock covers the entire frame, including its flush.  Closing the
     /// writer interrupts blocked writes and lock waiters; any partial frame
     /// belongs to a permanently closed stream.
     pub async fn write_frame(&self, bytes: &[u8]) -> io::Result<()> {
         let length = u32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Frame length exceeds u32"))?;
-        let mut closed = self.failure();
-        let result = tokio::select! {
-            biased;
-            _ = closed.wait_for(|failed| *failed) => {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "RPC output closed"))
-            }
-            result = async {
-                let mut writer = self.writer.lock().await;
-                writer.write_all(&length.to_be_bytes()).await?;
-                writer.write_all(bytes).await?;
-                writer.flush().await
-            } => result,
-        };
-        if result.is_err() {
-            self.close();
-        }
-        result
+        self.write_parts(Some(&length.to_be_bytes()), bytes).await
     }
 }
 

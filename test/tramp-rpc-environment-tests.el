@@ -316,40 +316,5 @@
         (when-let* ((buffer (get-buffer name)))
           (kill-buffer buffer))))))
 
-(ert-deftest tramp-rpc-mock-test-autoload-runner-discovers-installed-msgpack ()
-  "The runner finds installed msgpack without activating an installed TRAMP."
-  (let* ((home (make-temp-file "tramp-rpc-autoload-home-" t))
-         (elpa (expand-file-name ".emacs.d/elpa" home))
-         (msgpack-dir (expand-file-name "msgpack-0.1.1" elpa))
-         (tramp-dir (expand-file-name "tramp-99.0" elpa))
-         (msgpack (locate-library "msgpack"))
-         (source (file-name-directory (locate-library "tramp")))
-         (runner (expand-file-name "test/run-autoload-tests.sh"
-                                   tramp-rpc-mock-test--project-root))
-         (process-environment (copy-sequence process-environment))
-         (default-directory temporary-file-directory))
-    (unwind-protect
-        (progn
-          (make-directory msgpack-dir t)
-          (copy-file msgpack (expand-file-name (file-name-nondirectory msgpack)
-                                               msgpack-dir))
-          (with-temp-file (expand-file-name "msgpack-pkg.el" msgpack-dir)
-            (insert "(define-package \"msgpack\" \"0.1.1\" \"Test dependency\" nil)\n"))
-          (make-directory tramp-dir t)
-          (with-temp-file (expand-file-name "tramp-pkg.el" tramp-dir)
-            (insert "(define-package \"tramp\" \"99.0\" \"Must not activate\" nil)\n"))
-          (with-temp-file (expand-file-name "tramp-autoloads.el" tramp-dir)
-            (insert "(error \"Installed TRAMP must not be activated\")\n"))
-          (setenv "HOME" home)
-          (setenv "XDG_CONFIG_HOME" (expand-file-name ".config" home))
-          (setenv "EMACSLOADPATH" nil)
-          (setenv "MSGPACK_SOURCE" nil)
-          (setenv "TRAMP_SOURCE" source)
-          (with-temp-buffer
-            (let ((status (call-process "bash" nil t nil runner)))
-              (ert-info ((buffer-string))
-                (should (= status 0))))))
-      (delete-directory home t))))
-
 (provide 'tramp-rpc-environment-tests)
 ;;; tramp-rpc-environment-tests.el ends here

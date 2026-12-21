@@ -515,11 +515,22 @@ Only a missing file's write check falls back to its immediate parent."
   "Like `file-executable-p' for TRAMP-RPC FILENAME."
   (tramp-rpc--file-access-p filename "x"))
 
+(defun tramp-rpc--stat-nonexistent-error-p (err)
+  "Return non-nil if `file-error' ERR represents ELOOP or ENOTDIR.
+Inspects only the structured RPC error data attached by
+`tramp-rpc--signal-rpc-error', never rendered message text or filenames."
+  (let* ((tail (car (last (cdr err))))
+         (data (and (consp tail) (consp (car tail)) tail))
+         (error-kind (and data (alist-get 'error_kind data)))
+         (os-errno (and data (alist-get 'os_errno data))))
+    (or (member error-kind '("symlink_loop" "not_a_directory"))
+        (memql os-errno '(20 40)))))
+
 (defun tramp-rpc--call-file-stat (vec localname &optional lstat)
   "Call file.stat for LOCALNAME on VEC, returning nil if file doesn't exist.
 If LSTAT is non-nil, don't follow symlinks.
-Uses `tramp-rpc--call' internally but converts file-missing and
-ELOOP errors to nil (the file effectively doesn't exist for stat)."
+Uses `tramp-rpc--call' internally but converts file-missing,
+ELOOP, and ENOTDIR errors to nil (the file effectively doesn't exist for stat)."
   (let* ((use-cache (not (eq remote-file-name-inhibit-cache t)))
          (cache-key (tramp-rpc--file-stat-cache-key vec localname lstat))
          (cached (if use-cache
@@ -531,7 +542,11 @@ ELOOP errors to nil (the file effectively doesn't exist for stat)."
       (let ((params (append (tramp-rpc--encode-path localname)
                             (when lstat '((lstat . t))))))
         (condition-case err
-            (let ((stat (tramp-rpc--call vec "file.stat" params)))
+            ;; Suppress TRAMP's signal hook around the RPC call: it flattens
+            ;; `signal' data into a single string, destroying `error_kind' and
+            ;; `os_errno' before `tramp-rpc--stat-nonexistent-error-p' runs.
+            (let ((stat (let (signal-hook-function)
+                          (tramp-rpc--call vec "file.stat" params))))
               (when use-cache
                 (tramp-rpc--cache-file-stat-result vec localname stat lstat))
               stat)
@@ -543,14 +558,12 @@ ELOOP errors to nil (the file effectively doesn't exist for stat)."
            ;; Return nil for ELOOP (symlink loop) and ENOTDIR (path component
            ;; is not a directory, e.g. "file.py/.editorconfig") - the file
            ;; can't be resolved, so it effectively doesn't exist for stat purposes.
-           (let ((message (error-message-string err)))
-             (if (or (string-match-p "Too many levels of symbolic links" message)
-                     (string-match-p "Not a directory" message))
-                 (progn
-                   (when use-cache
-                     (tramp-rpc--cache-file-stat-result vec localname nil lstat))
-                   nil)
-               (signal (car err) (cdr err))))))))))
+           (if (tramp-rpc--stat-nonexistent-error-p err)
+               (progn
+                 (when use-cache
+                   (tramp-rpc--cache-file-stat-result vec localname nil lstat))
+                 nil)
+             (signal (car err) (cdr err)))))))))
 
 (defun tramp-rpc--file-exists-cache-lookup (filename &optional vec)
   "Return cached `file-exists-p' value for FILENAME on VEC, or `not-cached'.
@@ -566,11 +579,24 @@ inhibition bypasses the stored entry without purging it."
           (if stat-cached t nil)
         (tramp-rpc--cache-lookup tramp-rpc--file-exists-cache cache-key vec)))))
 
+(defun tramp-rpc--lookup-external-file-exists (filename)
+  "Query `tramp-rpc-file-exists-cache-functions' for FILENAME."
+  (let ((result 'not-cached))
+    (run-hook-wrapped
+     'tramp-rpc-file-exists-cache-functions
+     (lambda (fn)
+       (let ((value (funcall fn filename)))
+         (unless (eq value 'not-cached)
+           (setq result value)
+           t))))
+    result))
+
 (defun tramp-rpc-handle-file-exists-p (filename)
   "Like `file-exists-p' for TRAMP-RPC files.
-Uses TRAMP-RPC caches and Magit ancestor scan data before falling back to a
-single `file.stat' RPC.  This avoids latency-amplified marker scans from
-Projectile, project.el, and editorconfig during Magit section expansion.
+Uses TRAMP-RPC caches and registered external file-exists caches before
+falling back to a single `file.stat' RPC.  This avoids latency-amplified
+marker scans from Projectile, project.el, and editorconfig during Magit
+section expansion.
 FILENAME is the file name being handled."
   (or
    ;; Preserve TRAMP's completion/root and non-essential fast paths, but avoid
@@ -594,7 +620,7 @@ FILENAME is the file name being handled."
             (t
              (pcase (if (eq remote-file-name-inhibit-cache t)
                         'not-cached
-                      (tramp-rpc-magit--file-exists-p expanded))
+                      (tramp-rpc--lookup-external-file-exists expanded))
                ('not-cached
                 (pcase (tramp-rpc--file-exists-cache-lookup expanded v)
                   ('not-cached
@@ -619,7 +645,7 @@ A directory must be searchable, not necessarily readable."
 Use cached missing marker results, otherwise ask the remote kernel."
   (pcase (if (eq remote-file-name-inhibit-cache t)
              'not-cached
-           (tramp-rpc-magit--file-exists-p filename))
+           (tramp-rpc--lookup-external-file-exists filename))
     ('nil nil)
     (_ (tramp-rpc--file-access-p filename "r"))))
 
@@ -819,6 +845,61 @@ instead of `tramp-handle-file-modes' which probes `file-attributes' and
                 (mode (alist-get 'mode stat)))
       (logand mode #o7777))))
 
+(defun tramp-rpc--stat-modtime (stat)
+  "Return the modification time in the `file.stat' result STAT."
+  (tramp-rpc--decode-timestamp
+   (alist-get 'mtime stat) (alist-get 'mtime_nsec stat)))
+
+(defun tramp-rpc--visited-file-stat (filename)
+  "Return a fresh follow stat of FILENAME, or nil when it does not exist.
+`insert-file-contents' and `write-region' record the visited modtime
+from an fstat of the opened file: for a symlink, the target.
+`file-attributes' is lstat and reports the link itself, so the generic
+TRAMP modtime handlers compare times of two different files when
+FILENAME is a symlink.  Follow symlinks here, as the C primitives
+`set-visited-file-modtime' and `verify-visited-file-modtime' do."
+  (with-parsed-tramp-file-name
+      (tramp-rpc--expand-preserving-hops filename) nil
+    (let ((remote-file-name-inhibit-cache t))
+      (tramp-rpc--call-file-stat v localname nil))))
+
+(defun tramp-rpc-handle-set-visited-file-modtime (&optional time-list)
+  "Like `set-visited-file-modtime' for TRAMP-RPC files.
+Without TIME-LIST, record the modtime of the file that variable
+`buffer-file-name' resolves to, following symlinks."
+  (unless (buffer-file-name)
+    (error "Can't set-visited-file-modtime: buffer `%s' not visiting a file"
+           (buffer-name)))
+  (unless time-list
+    (setq time-list
+          (if-let* ((stat (tramp-rpc--visited-file-stat (buffer-file-name))))
+              (tramp-rpc--stat-modtime stat)
+            tramp-time-doesnt-exist)))
+  (tramp-run-real-handler #'set-visited-file-modtime (list time-list)))
+
+(defun tramp-rpc-handle-verify-visited-file-modtime (&optional buf)
+  "Like `verify-visited-file-modtime' for TRAMP-RPC files.
+Compare the recorded modtime with a fresh follow stat of variable
+`buffer-file-name', so a rewritten symlink target is detected.
+`verify-visited-file-modtime' calls this only when BUF visits a file
+and `visited-file-modtime' is not 0."
+  (with-current-buffer (or buf (current-buffer))
+    (let ((filename (buffer-file-name)))
+      (if (or (not filename)
+              (eq (visited-file-modtime) 0)
+              ;; Do not open a connection only to verify.
+              (not (file-remote-p filename nil 'connected)))
+          t
+        (let ((stat (tramp-rpc--visited-file-stat filename))
+              (recorded (visited-file-modtime)))
+          (if stat
+              ;; Same tolerance as `tramp-handle-verify-visited-file-modtime'.
+              (< (abs (tramp-time-diff (tramp-rpc--stat-modtime stat) recorded))
+                 2)
+            ;; The file does not exist: the buffer agrees only when it
+            ;; recorded that.
+            (time-equal-p recorded tramp-time-doesnt-exist)))))))
+
 (defun tramp-rpc--batch-follow-stats (vec local1 local2 &optional first-required)
   "Fetch follow-stat results for LOCAL1 and LOCAL2 on VEC in at most 1 RTT.
 Returns (STAT1 . STAT2), consulting and updating `tramp-rpc--file-stat-cache'.
@@ -853,8 +934,10 @@ signaled."
              (decode
               (lambda (local raw)
                 (condition-case err
-                    (let ((stat (tramp-rpc--batch-result-or-signal
-                                 "file.stat" local raw)))
+                    ;; Keep structured RPC error data intact for the handler.
+                    (let ((stat (let (signal-hook-function)
+                                  (tramp-rpc--batch-result-or-signal
+                                   "file.stat" local raw))))
                       (when use-cache
                         (tramp-rpc--cache-file-stat-result vec local stat nil))
                       stat)
@@ -863,14 +946,13 @@ signaled."
                      (tramp-rpc--cache-file-stat-result vec local nil nil))
                    nil)
                   (file-error
-                   (let ((message (error-message-string err)))
-                     (if (or (string-match-p "Too many levels of symbolic links" message)
-                             (string-match-p "Not a directory" message))
-                         (progn
-                           (when use-cache
-                             (tramp-rpc--cache-file-stat-result vec local nil nil))
-                           nil)
-                       (signal (car err) (cdr err)))))))))
+                   (if (tramp-rpc--stat-nonexistent-error-p err)
+                       (progn
+                         (when use-cache
+                           (tramp-rpc--cache-file-stat-result
+                            vec local nil nil))
+                         nil)
+                     (signal (car err) (cdr err))))))))
         (let ((stat1 (funcall decode local1 (nth 0 results))))
           (cons stat1
                 (and (or stat1 (not first-required))
@@ -1665,9 +1747,10 @@ PRESERVE-PERMISSIONS non-nil preserves file permissions."
                                       (file-name-unquote v1-localname)))
                              (dest . ,(tramp-rpc--path-to-bin
                                        (file-name-unquote v2-localname)))
-                             (preserve . ,(if (or keep-time preserve-uid-gid
-                                                   preserve-permissions)
-                                              t :msgpack-false))
+                             (preserve_permissions . ,(if preserve-permissions
+                                                          t :msgpack-false))
+                             (preserve_times . ,(if keep-time
+                                                    t :msgpack-false))
                              (overwrite . ,(if ok-if-already-exists
                                                t :msgpack-false))))
           (when preserve-uid-gid
@@ -1819,7 +1902,6 @@ COPY-CONTENTS non-nil copies directory contents."
                 (tramp-rpc--call v1 "file.copy"
                                  `((src . ,(tramp-rpc--path-to-bin src-localname))
                                    (dest . ,(tramp-rpc--path-to-bin actual-dest-localname))
-                                   (preserve . ,(if keep-date t :msgpack-false))
                                    (preserve_permissions . t)
                                    (preserve_times . ,(if keep-date t :msgpack-false))
                                    (overwrite . t)
@@ -2672,8 +2754,8 @@ connection."
     (program &optional infile destination _display &rest args)
   "Like `process-file' for TRAMP-RPC files.
 Resolves PROGRAM path and loads direnv environment from working directory.
-When `tramp-rpc-magit--process-caches' is populated (during magit
-refresh), git commands are served from the prefetch cache when possible.
+When `tramp-rpc-process-file-cache-lookup-function' is set (e.g. during
+Magit refresh), eligible commands are served from cache when possible.
 INFILE is the input file name.
 DESTINATION controls where standard output and error are sent, as for
 `process-file'.
@@ -2682,11 +2764,13 @@ ARGS contains the original function arguments."
     ;; Unquote localname in case of file-name-quoted paths (e.g. /: prefix),
     ;; and treat an empty one as the remote home directory.
     (setq localname (tramp-rpc--process-directory localname))
-    ;; Try serving from magit prefetch cache first (no RPC needed)
+    ;; Try serving from the external process-file cache first (no RPC needed).
     (let* ((cache-output-p (and (null infile)
                                 (tramp-rpc--process-file-cache-output-p destination)))
-           (cached (when cache-output-p
-                     (tramp-rpc-magit--process-cache-lookup program args))))
+           (cached (when (and cache-output-p
+                              tramp-rpc-process-file-cache-lookup-function)
+                     (funcall tramp-rpc-process-file-cache-lookup-function
+                              program args))))
       (if cached
           ;; Cache hit - serve from prefetch
           (let ((exit-code (car cached))
@@ -2750,31 +2834,10 @@ ARGS contains the original function arguments."
                             (stderr (tramp-rpc--decode-output
                                      (alist-get 'stderr result))))
 
-                        ;; Never let merged diagnostics poison stdout-only
-                        ;; cache entries used by subsequent Magit calls.
-                        (when cache-output-p
-                          (tramp-rpc-magit--process-cache-store
-                           program args exit-code stdout))
-
-                        ;; Let the real `update-index --refresh' run, then
-                        ;; build the read snapshot used by later Magit calls.
-                        ;; It exits 1 when tracked files need an update, which
-                        ;; is the usual state of a worktree with changes.
-                        (when (and
-                               (null infile)
-                               (bound-and-true-p
-                                tramp-rpc-magit--allow-process-cache)
-                               (or (string-suffix-p "/git" program)
-                                   (string= "git" program))
-                               (memql exit-code '(0 1))
-                               (tramp-rpc-magit--git-cache-safe-environment-p))
-                          (let ((core-args
-                                 (tramp-rpc-magit--strip-git-prefix-args args)))
-                            (when (and
-                                   (equal (car core-args) "update-index")
-                                   (member "--refresh" core-args))
-                              (tramp-rpc-magit--clear-status-cache-for-connection v)
-                              (tramp-rpc-magit--prefetch default-directory))))
+                        (run-hook-with-args
+                         'tramp-rpc-process-file-after-run-functions
+                         v default-directory program args infile
+                         cache-output-p exit-code stdout)
 
                         (tramp-rpc--route-process-file-output
                          destination stdout stderr)
@@ -2932,6 +2995,9 @@ REPLACE non-nil replaces the accessible buffer contents."
                         (not (if (memq writable '(t :msgpack-false))
                                  (eq writable t)
                                (file-writable-p filename))))
+                  ;; `stat' is an fstat of the opened file: for a symlink, the
+                  ;; target.  `tramp-rpc-handle-verify-visited-file-modtime'
+                  ;; follows symlinks to match.
                   (if stat
                       (set-visited-file-modtime
                        (tramp-rpc--decode-timestamp
@@ -3038,23 +3104,26 @@ Check if file ownership would be preserved when creating FILENAME.
 If GROUP is non-nil, also check that group would be preserved.
 Uses cached `file-attributes' and connection-cached remote uid/gid,
 so this typically requires no RPC calls."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
-    (with-tramp-file-property
-        v localname
-        (format "file-ownership-preserved-p%s" (if group "-group" ""))
-      (let ((attributes (file-attributes filename 'integer)))
-        ;; Return t if the file doesn't exist, since it's true that no
-        ;; information would be lost by an (attempted) delete and create.
-        (or (null attributes)
-            (and
-             (= (file-attribute-user-id attributes)
-                (tramp-get-remote-uid v 'integer))
-             (or (not group)
-                 ;; On BSD-derived systems files always inherit the
-                 ;; parent directory's group, so skip the group-gid test.
-                 (tramp-check-remote-uname v tramp-bsd-unames)
-                 (= (file-attribute-group-id attributes)
-                    (tramp-get-remote-gid v 'integer)))))))))
+  (let ((expanded (tramp-rpc--expand-preserving-hops filename)))
+    (with-parsed-tramp-file-name expanded nil
+      (with-tramp-file-property
+          v localname
+          (tramp-rpc--file-property-key
+           v localname
+           (format "file-ownership-preserved-p%s" (if group "-group" "")))
+        (let ((attributes (file-attributes expanded 'integer)))
+          ;; Return t if the file doesn't exist, since it's true that no
+          ;; information would be lost by an (attempted) delete and create.
+          (or (null attributes)
+              (and
+               (= (file-attribute-user-id attributes)
+                  (tramp-get-remote-uid v 'integer))
+               (or (not group)
+                   ;; On BSD-derived systems files always inherit the
+                   ;; parent directory's group, so skip the group-gid test.
+                   (tramp-check-remote-uname v tramp-bsd-unames)
+                   (= (file-attribute-group-id attributes)
+                      (tramp-get-remote-gid v 'integer))))))))))
 
 (defun tramp-rpc-handle-expand-file-name (name &optional dir)
   "Like `expand-file-name' for TRAMP-RPC files.
@@ -3225,14 +3294,16 @@ expanding a relative remote localname against the remote home directory."
     (substitute-in-file-name . tramp-handle-substitute-in-file-name)
 
     ;; =========================================================================
-    ;; Generic TRAMP handlers for local Emacs state (locking, modtime, temp files)
+    ;; Generic TRAMP handlers for local Emacs state (locking, temp files)
     ;; =========================================================================
     (file-locked-p . tramp-handle-file-locked-p)
     (lock-file . tramp-handle-lock-file)
     (unlock-file . tramp-handle-unlock-file)
     (make-lock-file-name . tramp-handle-make-lock-file-name)
-    (set-visited-file-modtime . tramp-handle-set-visited-file-modtime)
-    (verify-visited-file-modtime . tramp-handle-verify-visited-file-modtime)
+    ;; Follow symlinks, as the read and write paths record the visited
+    ;; modtime from an fstat; the generic handlers use lstat.
+    (set-visited-file-modtime . tramp-rpc-handle-set-visited-file-modtime)
+    (verify-visited-file-modtime . tramp-rpc-handle-verify-visited-file-modtime)
     (make-auto-save-file-name . tramp-handle-make-auto-save-file-name)
     (make-nearby-temp-file . tramp-handle-make-nearby-temp-file)
     (temporary-file-directory . tramp-handle-temporary-file-directory)
@@ -3389,12 +3460,15 @@ cleanup of all connections has run."
             (process (cdr generation)))
         (when (processp process)
           (tramp-rpc--cleanup-connection-generation
-           process vec "explicit global disconnect\n" :explicit-disconnect t)
-          (tramp-rpc--cleanup-controlmaster vec))))
+           process vec "explicit global disconnect\n" :explicit-disconnect t))))
     (clrhash tramp-rpc--watch-leases)
     (tramp-rpc--cleanup-file-notify-for-connection)
-    ;; Include direct SSH PTYs whose RPC generation died before global cleanup.
+    ;; Delete all remaining relays (including direct SSH PTYs whose RPC
+    ;; generation died earlier) before checking ControlMaster sharing.
     (tramp-rpc--cleanup-managed-processes)
+    (dolist (generation generations)
+      (when (processp (cdr generation))
+        (tramp-rpc--cleanup-controlmaster (car generation))))
     ;; Also kill orphaned auth buffers from failed connection attempts.
     (dolist (buf (buffer-list))
       (when (string-match-p "\\` \\*tramp-rpc-auth " (buffer-name buf))

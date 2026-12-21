@@ -33,3 +33,4 @@ result
 /.cache/
 /.ruff_cache/
 /.config.local
+/xtask/target/

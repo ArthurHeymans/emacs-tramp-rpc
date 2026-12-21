@@ -149,7 +149,7 @@ Value is a cons cell (CHECKED . RESULT).")
       (let ((key (pop fields))
             (value (pop fields)))
         (pcase key
-          (:pty (setf (tramp-rpc-remote-process-pty remote) value))
+          (:kind (setf (tramp-rpc-remote-process-kind remote) value))
           (:user-sentinel
            (setf (tramp-rpc-remote-process-user-sentinel remote) value))
           (:stderr-process
@@ -904,6 +904,95 @@ This tests Issue #13: Chinese characters decode incorrectly."
       (tramp-rpc-test--with-call-count 1
         (insert-file-contents tmp))
       (should (equal (buffer-string) "test content")))))
+
+(defun tramp-rpc-test--mtime (filename)
+  "Return the modification time of FILENAME from a fresh `file-attributes'."
+  (let ((remote-file-name-inhibit-cache t))
+    (file-attribute-modification-time (file-attributes filename))))
+
+(ert-deftest tramp-rpc-test05-visited-symlink-modtime ()
+  "Visited-file modtime of a symlink tracks the target, as for local files.
+`insert-file-contents' and `write-region' record the modtime from an
+fstat of the opened file, the target.  `file-attributes' is lstat and
+reports the link itself.  The generic TRAMP handlers compared the two,
+so every edit of a visited symlink was a supersession once the link and
+its target differed by more than 2 s, and so was every edit after the
+first save.  `tramp-rpc-handle-verify-visited-file-modtime' follows
+symlinks: a visit verifies, a save verifies, and a target rewritten by
+another process is detected."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-file target "target content"
+    (let ((link (tramp-rpc-test--make-temp-name))
+          ;; Keep `save-buffer' on the in-place `write-region' path, with
+          ;; no backup or lock files beside the link and no edit of the
+          ;; content on save.
+          (make-backup-files nil)
+          (create-lockfiles nil)
+          (file-precious-flag nil)
+          (require-final-newline nil)
+          buffer)
+      (unwind-protect
+          (progn
+            (condition-case nil
+                (make-symbolic-link target link)
+              (file-error (ert-skip "Symlinks not supported")))
+            ;; The link and its target must differ by more than the 2 s
+            ;; tolerance of the verifier, as in the field: a link made
+            ;; long after the target, or a target rewritten after the
+            ;; link.  Push the target forward instead of sleeping.
+            (set-file-times target (time-add (current-time) 60))
+            (should (> (abs (float-time (time-subtract
+                                         (tramp-rpc-test--mtime target)
+                                         (tramp-rpc-test--mtime link))))
+                       2))
+            (setq buffer (find-file-noselect link))
+            (with-current-buffer buffer
+              (ert-info ("visit records the target's modtime and verifies")
+                ;; `find-file-noselect' abbreviates the name; the buffer
+                ;; must still visit the link, not its target.
+                (should (equal (expand-file-name buffer-file-name) link))
+                (should (file-symlink-p buffer-file-name))
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("set-visited-file-modtime without a time follows the link")
+                (set-visited-file-modtime (tramp-rpc-test--mtime link))
+                (should-not (verify-visited-file-modtime))
+                (set-visited-file-modtime)
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("save records the post-write modtime and verifies")
+                ;; `basic-save-buffer' refuses a buffer that fails to verify.
+                (goto-char (point-max))
+                (insert " edited")
+                (save-buffer)
+                (should-not (buffer-modified-p))
+                (should (equal (with-temp-buffer
+                                 (insert-file-contents target)
+                                 (buffer-string))
+                               "target content edited"))
+                (should (time-equal-p (visited-file-modtime)
+                                      (tramp-rpc-test--mtime target)))
+                (should (verify-visited-file-modtime)))
+              (ert-info ("a target rewritten after the visit is detected")
+                (let ((link-mtime (tramp-rpc-test--mtime link)))
+                  (write-region "rewritten elsewhere" nil target)
+                  ;; The rewrite happens within the 2 s tolerance of the
+                  ;; verifier.  Push the target forward, as a rewrite more
+                  ;; than 2 s after the save would.
+                  (set-file-times target (time-add (current-time) 120))
+                  (should-not (verify-visited-file-modtime))
+                  ;; The link itself did not change: an lstat verifier
+                  ;; has nothing to detect the rewrite with.
+                  (should (time-equal-p (tramp-rpc-test--mtime link)
+                                        link-mtime))))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (ignore-errors (delete-file link))))))
 
 (ert-deftest tramp-rpc-test05-insert-file-contents-partial ()
   "Test partial `insert-file-contents' for TRAMP RPC files."
@@ -2180,7 +2269,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (set-process-filter process
                               (lambda (_process string)
                                 (setq output (concat output string))))
-          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
+          (puthash process (tramp-rpc-test--remote-state process :kind 'pty :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process (substring bytes 0 1))
           (tramp-rpc--queue-pty-delivery process (concat (substring bytes 1) "\n"))
           (tramp-rpc-test--wait-for
@@ -2206,7 +2295,7 @@ This matches the upstream `tramp-test28-process-file' test."
           (tramp-rpc-test--remote-state process :user-sentinel
                        (lambda (_process event)
                          (push event sentinel-events)))
-          (puthash process (tramp-rpc-test--remote-state process :pty t :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
+          (puthash process (tramp-rpc-test--remote-state process :kind 'pty :pending-output nil :pending-exit nil :delivery-timer nil) tramp-rpc--managed-processes)
           (tramp-rpc--queue-pty-delivery process "final output\n" 0 t)
           (while (process-live-p process)
             (accept-process-output process 0.1 nil t))

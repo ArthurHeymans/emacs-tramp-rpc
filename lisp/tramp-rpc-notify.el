@@ -33,7 +33,6 @@
 (defvar tramp-rpc--file-notify-descriptors (make-hash-table :test 'eq)
   "TRAMP-RPC file notification descriptors.")
 
-(declare-function file-notify--rm-descriptor "filenotify")
 (declare-function file-notify-rm-watch "filenotify")
 
 (defun tramp-rpc--file-notify-monitor (vec)
@@ -142,7 +141,10 @@ When VEC is nil, remove all descriptors."
       (when (and (boundp 'file-notify-descriptors)
                  (gethash descriptor file-notify-descriptors))
         (require 'filenotify)
-        (file-notify--rm-descriptor descriptor)))
+        ;; `file-notify--rm-descriptor' was removed in Emacs 32; our descriptor
+        ;; entry is already gone, so `file-notify-rm-watch' sends `stopped' and
+        ;; removes the descriptor on Emacs 28–32 without touching the remote.
+        (file-notify-rm-watch descriptor)))
     ;; Clear file-notify state from any remaining watch leases for this
     ;; connection (e.g., if called before or without watch cleanup).
     (let (drop-keys)

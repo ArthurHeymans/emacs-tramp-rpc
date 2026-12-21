@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Relay tramp-rpc-server stdio with seeded random chunking and delays.
 
-Run in place of the server binary (see scripts/chaos-test.sh).  Bytes are
+Run in place of the server binary (see `cargo xtask chaos`).  Bytes are
 never reordered or altered, only split at random offsets and delayed, so
 frames arrive torn across reads or coalesced with the frames behind them.
 """

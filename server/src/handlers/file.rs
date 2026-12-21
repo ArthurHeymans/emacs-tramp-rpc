@@ -2,7 +2,7 @@
 
 //! File metadata operations
 
-use crate::protocol::{FileAttributes, FileType, RpcError, RpcPath, from_value};
+use crate::protocol::{FileAttributes, FileType, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -27,7 +27,7 @@ pub async fn stat(params: Value) -> HandlerResult {
         lstat: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let path = params.path.resolve().await?;
     match get_file_attributes(path, params.lstat).await {
@@ -50,7 +50,7 @@ pub async fn access(params: Value) -> HandlerResult {
         check_parent_if_missing: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let mode = params
         .mode
         .bytes()
@@ -226,7 +226,7 @@ pub async fn truename(params: Value) -> HandlerResult {
         path: RpcPath,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let path = params.path.resolve().await?;
     let path_str = path.to_string_lossy().into_owned();
 
@@ -398,16 +398,16 @@ const GETENT_READER_TIMEOUT: Duration = Duration::from_millis(500);
 /// before the first ':'; any remaining member list is drained without storing).
 const GETENT_MAX_CAPTURE_BYTES: usize = 4096;
 
-/// Join the reader thread with a bounded timeout.
-fn bounded_join_reader(reader: std::thread::JoinHandle<Vec<u8>>) {
+/// Join the reader thread with a bounded timeout, returning its captured
+/// bytes if it exited cleanly before the deadline.
+fn bounded_join_reader(reader: std::thread::JoinHandle<Vec<u8>>) -> Option<Vec<u8>> {
     let deadline = Instant::now() + GETENT_READER_TIMEOUT;
     loop {
         if reader.is_finished() {
-            let _ = reader.join();
-            return;
+            return reader.join().ok();
         }
         if Instant::now() >= deadline {
-            return; // leak thread; unblocks once all pipe write-ends close
+            return None; // detach thread; unblocks once all pipe write-ends close
         }
         std::thread::sleep(GETENT_POLL_INTERVAL);
     }
@@ -468,10 +468,17 @@ fn getent_name(database: &str, id: u32) -> Result<Option<String>, ()> {
         }
     };
 
-    let buf = reader.join().map_err(|_| ())?;
+    let buf = bounded_join_reader(reader).ok_or(())?;
 
     if !status.success() {
-        return Ok(None); // definitive: id does not exist in any NSS database
+        // getent exits 2 when lookup returns NULL (missing key, or a fast
+        // backend error on glibc/NetBSD); other exit codes (usage, unknown
+        // database, signals) are definitely not absence.
+        return if status.code() == Some(2) {
+            Ok(None)
+        } else {
+            Err(())
+        };
     }
 
     parse_getent_name(&buf)
@@ -535,7 +542,10 @@ fn resolve_nss_name(
 
     let name_result: Result<Option<String>, ()> = match nss_name_by_id(kind, id) {
         Ok(Some(name)) => Ok(Some(name)),
-        Ok(None) | Err(_) => getent_name(database, id),
+        Ok(None) => getent_name(database, id),
+        // When libc already reported a transient error, getent exiting 2
+        // (NULL) cannot prove permanent absence on glibc/NetBSD.
+        Err(_) => getent_name(database, id).and_then(|name| name.map(Some).ok_or(())),
     };
 
     match name_result {
@@ -852,6 +862,29 @@ mod tests {
         assert_eq!(parse_getent_name(b":x:1:\n"), Ok(None));
         assert_eq!(parse_getent_name(b"no-separator"), Err(()));
         assert_eq!(parse_getent_name(b"bad\xff:x:1:\n"), Err(()));
+    }
+
+    #[test]
+    fn test_getent_name_rejects_invalid_database() {
+        // Note: passes trivially on platforms without `getent' (e.g. macOS).
+        assert_eq!(getent_name("nonexistent_db", 1), Err(()));
+    }
+
+    #[test]
+    fn test_bounded_join_reader_handles_success_panic_and_timeout() {
+        let fast = std::thread::spawn(|| b"ok".to_vec());
+        assert_eq!(bounded_join_reader(fast), Some(b"ok".to_vec()));
+
+        let panicked = std::thread::spawn(|| -> Vec<u8> { panic!("boom") });
+        assert_eq!(bounded_join_reader(panicked), None);
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let blocked = std::thread::spawn(move || {
+            let _ = rx.recv();
+            b"late".to_vec()
+        });
+        assert_eq!(bounded_join_reader(blocked), None);
+        drop(tx);
     }
 
     #[test]

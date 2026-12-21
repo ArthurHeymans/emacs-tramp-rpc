@@ -11,6 +11,7 @@ mod persist;
 mod pipe;
 mod pty;
 mod push;
+mod termination;
 #[cfg(test)]
 mod tests;
 
@@ -18,10 +19,12 @@ pub(crate) use persist::PERSIST_PROCESSES;
 pub use persist::{
     ack, has_live_processes, has_state, idle_state_changed, reattach, run_sender, wake_sender,
 };
+#[cfg(test)]
+pub(crate) use pipe::start;
 pub(crate) use pipe::{ChildError, ChildSpec, run_child, start_outcome};
-pub use pipe::{close_stdin, kill, run, signal_pid, start, write};
+pub use pipe::{close_stdin, kill, run, signal_pid, write};
 pub(crate) use pty::start_pty_outcome;
-pub use pty::{close_pty, kill_pty, resize_pty, start_pty, write_pty};
+pub use pty::{close_pty, kill_pty, resize_pty, write_pty};
 pub use push::{
     attach_notification_writer, detach_notification_writer, init_notification_writer,
     start_output_push,
@@ -38,6 +41,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -50,6 +54,7 @@ use tokio::sync::Mutex;
 use pipe::terminate_pipe_process;
 use pty::{PtyIoState, terminate_pty_process};
 use push::{OutputPush, stop_output_push};
+use termination::Termination;
 
 /// Upper bound for one test-only `read`/`read_pty` request.
 #[cfg(test)]
@@ -82,13 +87,76 @@ enum ProcessBackend {
 struct ManagedProcess {
     child_pid: u32,
     lifecycle: Arc<Mutex<()>>,
-    exit_status: Option<ExitStatus>,
-    // Retain an observed terminal status for a read that captured streams/fd
-    // before explicit SIGKILL removed its registry entry.
-    shared_exit_status: Arc<StdMutex<Option<ExitStatus>>>,
-    output_push: Option<OutputPush>,
-    terminating: bool,
+    // Shared with in-flight reads, push teardown, and kills so an observed
+    // terminal status survives registry removal.  After `retire_pty_process`
+    // removes the entry, teardown may also record a synthesized `SIGKILL`
+    // status here that is not a confirmed reap.
+    exit_status: Arc<StdMutex<Option<ExitStatus>>>,
+    delivery: Delivery,
     backend: ProcessBackend,
+}
+
+/// Who relays a managed process's output and reports its exit to the client.
+enum Delivery {
+    /// Nobody: the response announcing the process is still being written,
+    /// or a failed teardown handed back a process that was not being pushed.
+    Idle,
+    /// A push task forwards the output and reports the exit.
+    Pushing(OutputPush),
+    /// A kill, close or connection teardown, which reports the exit itself.
+    /// It admits no further kill or close and no new push; a connection
+    /// teardown joins one that is under way.
+    TearingDown,
+}
+
+/// A kill's or close's claim on a managed process's delivery, while the
+/// output push it displaced still runs.
+#[must_use]
+struct TeardownClaim {
+    teardown: Teardown,
+    push: Option<OutputPush>,
+}
+
+impl TeardownClaim {
+    /// Stop the displaced output push.  It owns the read loop, so it must
+    /// neither race the removal of the entry nor consume the final output:
+    /// only then may the process be signalled.
+    async fn stop_push(self) -> Teardown {
+        if let Some(push) = self.push {
+            stop_output_push(push).await;
+        }
+        self.teardown
+    }
+}
+
+/// A kill's or close's ownership of a managed process's delivery.
+struct Teardown {
+    pid: u32,
+    was_pushing: bool,
+    observed_exit: Arc<StdMutex<Option<ExitStatus>>>,
+}
+
+impl Teardown {
+    /// The status to report for the killed process: the one a reader or the
+    /// reap observed, else death by SIGKILL.
+    fn exit_status(&self) -> ExitStatus {
+        self.observed_exit
+            .lock()
+            .expect("shared exit status lock")
+            .unwrap_or_else(|| ExitStatus::from_raw(libc::SIGKILL))
+    }
+
+    /// Hand delivery back after the teardown failed: the process may live
+    /// on, so a later kill or close can retry and its output is pushed again.
+    fn abandon(self) {
+        if let Some(managed) = registry().lock().get_mut(&self.pid) {
+            managed.delivery = if self.was_pushing {
+                Delivery::Pushing(managed.backend.push_output(self.pid))
+            } else {
+                Delivery::Idle
+            };
+        }
+    }
 }
 
 impl ManagedProcess {
@@ -127,6 +195,42 @@ impl ManagedProcess {
 
     pub(super) fn is_pty(&self) -> bool {
         matches!(self.backend, ProcessBackend::Pty(_))
+    }
+
+    /// Last observed terminal status, if any.
+    pub(super) fn observed_exit(&self) -> Option<ExitStatus> {
+        *self.exit_status.lock().expect("exit status lock")
+    }
+
+    /// Record a terminal status in the slot shared with in-flight readers.
+    pub(super) fn record_exit(&self, status: ExitStatus) {
+        *self.exit_status.lock().expect("exit status lock") = Some(status);
+    }
+
+    /// Whether a kill, close or connection teardown owns this process.
+    fn in_teardown(&self) -> bool {
+        matches!(self.delivery, Delivery::TearingDown)
+    }
+
+    /// Give delivery to a teardown and return the output push it displaces.
+    fn begin_teardown(&mut self) -> Option<OutputPush> {
+        match std::mem::replace(&mut self.delivery, Delivery::TearingDown) {
+            Delivery::Pushing(push) => Some(push),
+            Delivery::Idle | Delivery::TearingDown => None,
+        }
+    }
+
+    /// Give delivery of the process registered as PID to a kill or close.
+    fn claim_teardown(&mut self, pid: u32) -> TeardownClaim {
+        let push = self.begin_teardown();
+        TeardownClaim {
+            teardown: Teardown {
+                pid,
+                was_pushing: push.is_some(),
+                observed_exit: Arc::clone(&self.exit_status),
+            },
+            push,
+        }
     }
 }
 
@@ -288,6 +392,30 @@ fn set_test_process_group_signal_error(error: Option<i32>) {
         .expect("test process-group signal error lock") = error;
 }
 
+fn send_pid_signal(pid: u32, signal: i32, group: bool) -> std::io::Result<()> {
+    let target = i32::try_from(pid)
+        .ok()
+        .and_then(RustixPid::from_raw)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
+    let result = if signal == 0 {
+        if group {
+            rustix::process::test_kill_process_group(target)
+        } else {
+            rustix::process::test_kill_process(target)
+        }
+    } else {
+        let signal = rustix_signal(signal).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
+        })?;
+        if group {
+            rustix::process::kill_process_group(target, signal)
+        } else {
+            rustix::process::kill_process(target, signal)
+        }
+    };
+    result.map_err(std::io::Error::from)
+}
+
 fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(error) = *TEST_PROCESS_GROUP_SIGNAL_ERROR
@@ -298,18 +426,7 @@ fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(error));
     }
 
-    let pgid = i32::try_from(pid)
-        .ok()
-        .and_then(RustixPid::from_raw)
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
-    if signal == 0 {
-        rustix::process::test_kill_process_group(pgid).map_err(std::io::Error::from)
-    } else {
-        let signal = rustix_signal(signal).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
-        })?;
-        rustix::process::kill_process_group(pgid, signal).map_err(std::io::Error::from)
-    }
+    send_pid_signal(pid, signal, true)
 }
 
 fn rustix_signal(signal: i32) -> Option<RustixSignal> {
@@ -324,18 +441,7 @@ fn rustix_signal(signal: i32) -> Option<RustixSignal> {
 }
 
 fn signal_process(pid: u32, signal: i32) -> std::io::Result<()> {
-    let pid = i32::try_from(pid)
-        .ok()
-        .and_then(RustixPid::from_raw)
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "PID is out of range"))?;
-    if signal == 0 {
-        rustix::process::test_kill_process(pid).map_err(std::io::Error::from)
-    } else {
-        let signal = rustix_signal(signal).ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "Signal is out of range")
-        })?;
-        rustix::process::kill_process(pid, signal).map_err(std::io::Error::from)
-    }
+    send_pid_signal(pid, signal, false)
 }
 
 #[derive(Deserialize)]
@@ -494,8 +600,7 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
                 if persist && managed.is_pipe() {
                     return None;
                 }
-                managed.terminating = true;
-                managed.output_push.take()
+                managed.begin_teardown()
             })
             .collect()
     };
@@ -519,13 +624,10 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
 
     let pipe_reaps = pipe_pids
         .into_iter()
-        .map(|pid| async move { (pid, terminate_pipe_process(pid, libc::SIGTERM, true).await) });
-    let pty_reaps = pty_pids.into_iter().map(|pid| async move {
-        (
-            pid,
-            terminate_pty_process(pid, libc::SIGTERM, true, true).await,
-        )
-    });
+        .map(|pid| async move { (pid, terminate_pipe_process(pid, Termination::Cleanup).await) });
+    let pty_reaps = pty_pids
+        .into_iter()
+        .map(|pid| async move { (pid, terminate_pty_process(pid, Termination::Cleanup).await) });
     let (pipe_results, pty_results) = tokio::join!(
         futures::future::join_all(pipe_reaps),
         futures::future::join_all(pty_reaps)

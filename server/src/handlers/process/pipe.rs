@@ -4,7 +4,7 @@
 //! asynchronous `process.start`/`read`/`write`/`kill` family.
 
 use crate::msgpack_map;
-use crate::protocol::{ProcessResult, RpcError, RpcPath, from_value};
+use crate::protocol::{ProcessResult, RpcError, RpcPath, parse_params};
 use rmpv::Value;
 use rustix::io::fcntl_dupfd_cloexec;
 #[cfg(target_vendor = "apple")]
@@ -15,7 +15,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,11 +28,12 @@ use super::super::HandlerResult;
 #[cfg(test)]
 use super::MAX_PROCESS_READ_BYTES;
 use super::persist;
-use super::push::{new_pipe_push, send_exit_notification, stop_output_push};
+use super::push::send_exit_notification;
 use super::{
-    MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard, SignalCode,
-    configure_process_group, is_benign_stdin_error, registry, require_process_group_signal,
-    signal_process, signal_process_group, wait_for_process_group_exit,
+    Delivery, MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard,
+    SignalCode, Termination, configure_process_group, is_benign_stdin_error, registry,
+    require_process_group_signal, signal_process, signal_process_group,
+    wait_for_process_group_exit,
 };
 #[cfg(target_vendor = "apple")]
 use super::{set_fd_cloexec, set_fd_nonblocking};
@@ -422,7 +422,7 @@ pub(super) async fn run_with_output_limit(params: Value, output_limit: usize) ->
         merge_stderr: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     let env = params.env.map(Arc::new);
     let spec = ChildSpec {
         cmd: params.cmd,
@@ -476,7 +476,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
         clear_env: bool,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let cwd = expand_cwd(params.cwd.as_ref())
         .await
@@ -529,10 +529,8 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
     let managed = ManagedProcess {
         child_pid,
         lifecycle: Arc::new(Mutex::new(())),
-        exit_status: None,
-        shared_exit_status: Arc::new(StdMutex::new(None)),
-        output_push: None,
-        terminating: false,
+        exit_status: Arc::new(StdMutex::new(None)),
+        delivery: Delivery::Idle,
         backend: ProcessBackend::Pipe(PipeBackend {
             stdin: Arc::new(Mutex::new(child.stdin.take())),
             stdout: Arc::new(Mutex::new(child.stdout.take())),
@@ -556,7 +554,8 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
 }
 
 /// Start an async process
-pub async fn start(params: Value) -> HandlerResult {
+#[cfg(test)]
+pub(crate) async fn start(params: Value) -> HandlerResult {
     start_outcome(params).await.map(|(value, _)| value)
 }
 
@@ -575,7 +574,7 @@ pub async fn write(params: Value) -> HandlerResult {
         seq: Option<u64>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     let data = params.data;
 
@@ -657,7 +656,7 @@ pub async fn read(params: Value) -> HandlerResult {
         65536
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
 
     if params.max_bytes == 0 || params.max_bytes > MAX_PROCESS_READ_BYTES {
         return Err(RpcError::invalid_params(format!(
@@ -717,7 +716,7 @@ pub(super) async fn read_output_into(
             pipe.stdout.clone(),
             pipe.stderr.clone(),
             managed.lifecycle.clone(),
-            managed.shared_exit_status.clone(),
+            managed.exit_status.clone(),
         )
     };
     // Try to read stdout/stderr (with optional blocking timeout) without
@@ -809,18 +808,16 @@ impl ReadResult {
 pub(super) fn poll_exit_status(
     managed: &mut ManagedProcess,
 ) -> std::io::Result<Option<ExitStatus>> {
-    if managed.exit_status.is_none()
-        && let Some(pipe) = managed.as_pipe_mut()
-    {
-        managed.exit_status = pipe.child.try_wait()?;
-        if managed.exit_status.is_some() {
-            *managed
-                .shared_exit_status
-                .lock()
-                .expect("shared pipe exit status lock") = managed.exit_status;
-        }
+    if let Some(status) = managed.observed_exit() {
+        return Ok(Some(status));
     }
-    Ok(managed.exit_status)
+    if let Some(pipe) = managed.as_pipe_mut()
+        && let Some(status) = pipe.child.try_wait()?
+    {
+        managed.record_exit(status);
+        return Ok(Some(status));
+    }
+    Ok(None)
 }
 
 async fn try_read_streams_into<ROut, RErr>(
@@ -931,7 +928,7 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
         pid: u32,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     crate::daemon::daemon_log!("process.close_stdin: pid={}", params.pid);
 
     let stdin = {
@@ -982,7 +979,7 @@ pub(super) async fn wait_pipe_child(pid: u32) -> Result<Option<ExitStatus>, RpcE
 pub(super) async fn retire_pipe_process(pid: u32) {
     let removed = registry().lock().remove(&pid);
     if let Some(managed) = removed
-        && managed.exit_status.is_none()
+        && managed.observed_exit().is_none()
         && let ProcessBackend::Pipe(mut pipe) = managed.backend
     {
         tokio::spawn(async move {
@@ -992,24 +989,25 @@ pub(super) async fn retire_pipe_process(pid: u32) {
 }
 
 /// Return whether this call found and handled the registry entry.
-/// For explicit `SIGKILL`, a missing entry is an idempotent natural-exit race
+/// For a teardown, a missing entry is an idempotent natural-exit race
 /// and returns `Ok(false)` (mirroring `terminate_pty_process`).
 pub(super) async fn terminate_pipe_process(
     pid: u32,
-    signal: i32,
-    escalate: bool,
+    termination: Termination,
 ) -> Result<bool, RpcError> {
+    let signal = termination.signal();
+    let escalate = termination.escalates();
     let Some((os_pid, lifecycle, shared_exit_status)) = ({
         let processes = registry().lock();
         processes.get(&pid).filter(|m| m.is_pipe()).map(|managed| {
             (
                 managed.child_pid,
                 managed.lifecycle.clone(),
-                managed.shared_exit_status.clone(),
+                managed.exit_status.clone(),
             )
         })
     }) else {
-        return if signal == libc::SIGKILL || escalate {
+        return if termination.is_teardown() {
             Ok(false)
         } else {
             Err(RpcError::process_error(format!("Process not found: {pid}")))
@@ -1026,12 +1024,9 @@ pub(super) async fn terminate_pipe_process(
     let cached = registry()
         .lock()
         .get(&pid)
-        .and_then(|managed| managed.exit_status);
+        .and_then(|managed| managed.observed_exit());
     if cached.is_some() && !escalate {
         if signal == libc::SIGKILL {
-            *shared_exit_status
-                .lock()
-                .expect("shared pipe exit status lock") = cached;
             retire_pipe_process(pid).await;
         }
         return Ok(true);
@@ -1081,9 +1076,6 @@ pub(super) async fn terminate_pipe_process(
         *shared_exit_status
             .lock()
             .expect("shared pipe exit status lock") = Some(exit_status);
-        if let Some(managed) = registry().lock().get_mut(&pid) {
-            managed.exit_status = Some(exit_status);
-        }
         if signal == libc::SIGKILL {
             retire_pipe_process(pid).await;
         }
@@ -1100,16 +1092,13 @@ pub(super) async fn terminate_pipe_process(
 /// handle to it any more.  REASON is why the client deleted its handle, when
 /// it told us.
 pub(super) async fn discard_pipe_process(pid: u32, reason: Option<String>) {
-    let push = registry()
+    let claim = registry()
         .lock()
         .get_mut(&pid)
         .filter(|managed| managed.is_pipe())
-        .and_then(|managed| {
-            managed.terminating = true;
-            managed.output_push.take()
-        });
-    if let Some(push) = push {
-        stop_output_push(push).await;
+        .map(|managed| managed.claim_teardown(pid));
+    if let Some(claim) = claim {
+        claim.stop_push().await;
     }
     match reason {
         Some(reason) => {
@@ -1117,7 +1106,7 @@ pub(super) async fn discard_pipe_process(pid: u32, reason: Option<String>) {
         }
         None => crate::daemon::daemon_log!("discarding pid={pid}: no client holds it"),
     }
-    if let Err(error) = terminate_pipe_process(pid, libc::SIGTERM, true).await {
+    if let Err(error) = terminate_pipe_process(pid, Termination::Cleanup).await {
         crate::daemon::daemon_log!("discarding pid={pid} failed: {}", error.message);
     }
     // Remove and reap in background if still alive so a failed discard never
@@ -1143,77 +1132,64 @@ pub async fn kill(params: Value) -> HandlerResult {
         SignalCode::Number(libc::SIGTERM)
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let signal = params.signal.resolve()?;
+    let params: Params = parse_params(params)?;
+    let termination = Termination::forward(params.signal.resolve()?);
     crate::daemon::daemon_log!(
-        "process.kill: pid={} signal={signal} reason={}",
+        "process.kill: pid={} signal={} reason={}",
         params.pid,
+        termination.signal(),
         params.reason.as_deref().unwrap_or("-")
     );
-    let marked_terminating = signal == libc::SIGKILL;
-    // The output push owns the read loop.  Stop it before destructive
-    // SIGKILL so it cannot race registry removal or consume final output.
-    let (push, shared_exit_status) = {
+    // Only SIGKILL takes the process over.  A surviving signal leaves the
+    // output push in charge, so its failure has nothing to hand back.
+    let claim = {
         let mut processes = registry().lock();
         let managed = processes
             .get_mut(&params.pid)
             .filter(|m| m.is_pipe())
             .ok_or_else(|| RpcError::process_error(format!("Process not found: {}", params.pid)))?;
-        if managed.terminating {
+        if managed.in_teardown() {
             return Err(RpcError::process_error(format!(
                 "Process is already terminating: {}",
                 params.pid
             )));
         }
-        if marked_terminating {
-            managed.terminating = true;
-            (
-                managed.output_push.take(),
-                Some(Arc::clone(&managed.shared_exit_status)),
-            )
-        } else {
-            (None, None)
-        }
+        termination
+            .is_teardown()
+            .then(|| managed.claim_teardown(params.pid))
     };
-    let pushing = push.is_some();
-    if let Some(push) = push {
-        stop_output_push(push).await;
-    }
-    let handled = match terminate_pipe_process(params.pid, signal, false).await {
-        Ok(handled) => handled,
-        Err(error) => {
-            // Only roll back `terminating` if THIS call set it; a failed
-            // non-SIGKILL signal must never clobber a concurrent SIGKILL or
-            // connection teardown.
-            if marked_terminating && let Some(managed) = registry().lock().get_mut(&params.pid) {
-                managed.terminating = false;
-                if pushing && managed.output_push.is_none() {
-                    managed.output_push = Some(new_pipe_push(params.pid));
+    let teardown = match claim {
+        Some(claim) => Some(claim.stop_push().await),
+        None => None,
+    };
+    match terminate_pipe_process(params.pid, termination).await {
+        // SIGKILL removed the entry, so no push task can report this exit.
+        // Only the caller that still owned the registry entry reports it.
+        Ok(true) => {
+            if let Some(teardown) = teardown {
+                let status = teardown.exit_status();
+                // In persistent mode the exit goes through the output log, so
+                // unacked output is delivered before it and it is replayed on
+                // reconnect if this transport is dying.
+                if let Some(log) = persist::log_for(params.pid) {
+                    crate::daemon::daemon_log!(
+                        "process.exit: pid={} {}",
+                        params.pid,
+                        super::push::describe_exit(Some(status))
+                    );
+                    log.finish(Some(status));
+                    persist::wake_sender();
+                } else {
+                    send_exit_notification(params.pid, Some(status)).await;
                 }
             }
-            return Err(error);
         }
-    };
-    // SIGKILL removed the entry, so no push task can report this exit.  Only
-    // the caller that still owned the registry entry reports SIGKILL.  In
-    // persistent mode route the exit through the output log so any unacked
-    // output is delivered before the exit and the exit is replayed on
-    // reconnect if this transport is dying.
-    if marked_terminating && handled {
-        let status = shared_exit_status
-            .as_ref()
-            .and_then(|status| *status.lock().expect("shared pipe exit status lock"))
-            .unwrap_or_else(|| ExitStatus::from_raw(signal));
-        if let Some(log) = persist::log_for(params.pid) {
-            crate::daemon::daemon_log!(
-                "process.exit: pid={} {}",
-                params.pid,
-                super::push::describe_exit(Some(status))
-            );
-            log.finish(Some(status));
-            persist::wake_sender();
-        } else {
-            send_exit_notification(params.pid, Some(status)).await;
+        Ok(false) => {}
+        Err(error) => {
+            if let Some(teardown) = teardown {
+                teardown.abandon();
+            }
+            return Err(error);
         }
     }
     Ok(Value::Boolean(true))
@@ -1230,7 +1206,7 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
         reason: Option<String>,
     }
 
-    let params: Params = from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let params: Params = parse_params(params)?;
     if params.pid == 0 {
         return Err(RpcError::invalid_params("PID must be greater than zero"));
     }

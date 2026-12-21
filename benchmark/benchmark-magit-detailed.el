@@ -202,10 +202,8 @@
           (insert "Results:\n")
           (insert (make-string 50 ?-) "\n")
           (dolist (entry result)
-            (let* ((key (if (symbolp (car entry))
-                            (symbol-name (car entry))
-                          (car entry)))
-                   (data (cdr entry))
+            (let* ((key (alist-get 'key entry))
+                   (data (alist-get 'result entry))
                    (exit-code (alist-get 'exit_code data))
                    (stdout (tramp-rpc--decode-output
                             (alist-get 'stdout data) nil)))

@@ -24,7 +24,7 @@
 ;; While remote plans run, connection filter input is split at random
 ;; offsets, so frames arrive torn and handlers run between the pieces.
 ;;
-;; scripts/chaos-test.sh runs this file against a server behind a relay
+;; `cargo xtask chaos' runs this file against a server behind a relay
 ;; that also delays and coalesces the byte stream.
 ;;
 ;; Environment:

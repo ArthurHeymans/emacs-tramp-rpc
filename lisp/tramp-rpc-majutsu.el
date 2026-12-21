@@ -76,8 +76,10 @@ result cannot fill, so prefetching would only add round trips."
 
 (defun tramp-rpc-majutsu--result (results key)
   "Find KEY in decoded batch RESULTS."
-  (cdr (cl-find key results :key (lambda (entry) (format "%s" (car entry)))
-                :test #'equal)))
+  (alist-get 'result
+             (cl-find key results
+                      :key (lambda (entry) (alist-get 'key entry))
+                      :test #'equal)))
 
 (defun tramp-rpc-majutsu--usable-result-p (result)
   "Return non-nil for an actual completed child RESULT, including jj errors."

@@ -14,9 +14,9 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::persist::{self, OutputLog};
-use super::pipe::{read_output_into, terminate_pipe_process};
-use super::pty::{read_pty_into, terminate_pty_process, wait_for_pty_readable};
-use super::{ProcessBackend, registry};
+use super::pipe::{poll_exit_status, read_output_into, terminate_pipe_process};
+use super::pty::{check_exit_status, read_pty_into, terminate_pty_process, wait_for_pty_readable};
+use super::{Delivery, ProcessBackend, Termination, registry};
 
 const PUSH_READ_MAX_BYTES: usize = 65_536;
 const PUSH_READ_TIMEOUT_MS: u64 = 200;
@@ -55,6 +55,17 @@ pub(super) struct OutputPush {
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     pub(super) task: JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl OutputPush {
+    pub(super) fn noop() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            wake: Arc::new(Notify::new()),
+            task: tokio::spawn(async {}),
+        }
+    }
 }
 
 pub(super) async fn stop_output_push(push: OutputPush) {
@@ -191,17 +202,92 @@ async fn wait_for_idle_push(stop: &AtomicBool, wake: &Notify) -> bool {
     }
 }
 
-/// Terminate PID after its output could not be read.  The client treats the
-/// resulting exit as final, so the child must not outlive it.
+/// Terminate persistent PID after its output could not be read.  The client
+/// treats the resulting exit as final, so the child must not outlive it.
 async fn abandon_unreadable_pipe(pid: u32) -> Option<ExitStatus> {
     crate::daemon::daemon_log!("process output error: pid={pid}, terminating");
     let shared = registry()
         .lock()
         .get(&pid)
-        .map(|managed| Arc::clone(&managed.shared_exit_status));
-    let _ = terminate_pipe_process(pid, libc::SIGKILL, false).await;
+        .map(|managed| Arc::clone(&managed.exit_status));
+    let _ = terminate_pipe_process(pid, Termination::Kill).await;
     registry().lock().remove(&pid);
     shared.and_then(|status| *status.lock().expect("shared exit status"))
+}
+
+fn spawn_exit_observer(pid: u32, pty: bool) -> OutputPush {
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Notify::new());
+    let task_stop = Arc::clone(&stop);
+    let task_wake = Arc::clone(&wake);
+    let task = tokio::spawn(async move {
+        while !task_stop.load(Ordering::Acquire) {
+            let exit_to_report = {
+                let mut processes = registry().lock();
+                let Some(managed) = processes.get_mut(&pid) else {
+                    break;
+                };
+                if !matches!(managed.delivery, Delivery::Pushing(_)) {
+                    break;
+                }
+                let exited = if pty {
+                    let (done, status) = check_exit_status(managed);
+                    done.then_some(status)
+                } else {
+                    poll_exit_status(managed).ok().flatten().map(Some)
+                };
+                if let Some(status) = exited {
+                    let io = managed.as_pty().map(|p| Arc::clone(&p.io));
+                    processes.remove(&pid);
+                    drop(processes);
+                    if let Some(io) = io {
+                        io.cancel();
+                    }
+                    Some(status)
+                } else {
+                    None
+                }
+            };
+            if let Some(status) = exit_to_report {
+                send_exit_notification(pid, status).await;
+                break;
+            }
+            if !wait_for_idle_push(&task_stop, &task_wake).await {
+                break;
+            }
+        }
+    });
+    OutputPush { stop, wake, task }
+}
+
+pub(super) async fn handle_push_read_failure(pid: u32, pty: bool) {
+    // The client treats the exit as final, so the child must not outlive it.
+    let shared = registry()
+        .lock()
+        .get(&pid)
+        .map(|managed| Arc::clone(&managed.exit_status));
+    let terminated = if pty {
+        terminate_pty_process(pid, Termination::Close).await
+    } else {
+        terminate_pipe_process(pid, Termination::Kill).await
+    };
+    if terminated.is_err() {
+        // Only suppress process.exit when the entry is still registered so a
+        // later kill or connection teardown can retry.  Keep an exit-only
+        // observer running instead of dropping back to `Idle` so a later
+        // natural exit still reaches the client without spinning on reads.
+        // PTY Close removes the entry before returning a post-SIGKILL reap
+        // error, in which case the client still needs the exit notification.
+        if let Some(managed) = registry().lock().get_mut(&pid) {
+            if matches!(managed.delivery, Delivery::Pushing(_)) {
+                managed.delivery = Delivery::Pushing(spawn_exit_observer(pid, pty));
+            }
+            return;
+        }
+    }
+    registry().lock().remove(&pid);
+    let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
+    send_exit_notification(pid, status).await;
 }
 
 fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHandle<()> {
@@ -225,8 +311,7 @@ fn spawn_pipe_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHa
             )
             .await
             else {
-                let status = abandon_unreadable_pipe(pid).await;
-                send_exit_notification(pid, status).await;
+                handle_push_read_failure(pid, false).await;
                 break;
             };
 
@@ -329,16 +414,7 @@ fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHan
 
         while !stop.load(Ordering::Acquire) {
             let Ok(result) = read_pty_into(pid, &mut buf).await else {
-                // The client treats the exit as final, so the child must not
-                // outlive it.
-                let shared = registry()
-                    .lock()
-                    .get(&pid)
-                    .map(|managed| Arc::clone(&managed.shared_exit_status));
-                let _ = terminate_pty_process(pid, libc::SIGKILL, true, true).await;
-                registry().lock().remove(&pid);
-                let status = shared.and_then(|status| *status.lock().expect("shared exit status"));
-                send_exit_notification(pid, status).await;
+                handle_push_read_failure(pid, true).await;
                 break;
             };
             if result.pending {
@@ -400,18 +476,17 @@ fn spawn_pty_push(pid: u32, stop: Arc<AtomicBool>, wake: Arc<Notify>) -> JoinHan
     })
 }
 
-pub(super) fn new_pipe_push(pid: u32) -> OutputPush {
-    let stop = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(Notify::new());
-    let task = spawn_pipe_push(pid, Arc::clone(&stop), Arc::clone(&wake));
-    OutputPush { stop, wake, task }
-}
-
-pub(super) fn new_pty_push(pid: u32) -> OutputPush {
-    let stop = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(Notify::new());
-    let task = spawn_pty_push(pid, Arc::clone(&stop), Arc::clone(&wake));
-    OutputPush { stop, wake, task }
+impl ProcessBackend {
+    /// Start a task pushing the output and exit of this process, known as PID.
+    pub(super) fn push_output(&self, pid: u32) -> OutputPush {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+        let task = match self {
+            Self::Pipe(_) => spawn_pipe_push(pid, Arc::clone(&stop), Arc::clone(&wake)),
+            Self::Pty(_) => spawn_pty_push(pid, Arc::clone(&stop), Arc::clone(&wake)),
+        };
+        OutputPush { stop, wake, task }
+    }
 }
 
 /// Start pushing output and exit notifications for the newly started PID.
@@ -424,14 +499,9 @@ pub async fn start_output_push(pid: u32) {
     let Some(managed) = processes.get_mut(&pid) else {
         return;
     };
-    if managed.terminating || managed.output_push.is_some() {
-        return;
+    if matches!(managed.delivery, Delivery::Idle) {
+        managed.delivery = Delivery::Pushing(managed.backend.push_output(pid));
     }
-    let push = match managed.backend {
-        ProcessBackend::Pipe(_) => new_pipe_push(pid),
-        ProcessBackend::Pty(_) => new_pty_push(pid),
-    };
-    managed.output_push = Some(push);
 }
 
 #[cfg(test)]
