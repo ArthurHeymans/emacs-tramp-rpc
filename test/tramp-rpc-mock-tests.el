@@ -13671,14 +13671,18 @@ which alone would hide what shut the process down."
       (should (< (cl-position "ConnectTimeout=30" args :test #'equal)
                  (cl-position "ConnectTimeout=10" args :test #'equal))))))
 
-(ert-deftest tramp-rpc-mock-test-persist-probe-succeeds-with-foreground-master ()
-  "With ControlPersist no the probe reports success while its master runs on."
+(defun tramp-rpc-mock-test--run-probe (master-pid-fn)
+  "Probe a host whose ssh creates the socket and keeps running.
+MASTER-PID-FN is called with the probe process and returns the PID of the
+master answering on the socket.  Return (RESULT PROBE OWNED-ENTRY), and
+leave the probe process for the caller to delete."
   (let* ((vec (tramp-dissect-file-name "/rpc:probe-foreground:/tmp/"))
          (dir (make-temp-file "tramp-rpc-probe" t))
          (socket (expand-file-name "socket" dir))
          (tramp-rpc-use-controlmaster t)
          (tramp-rpc--owned-controlmasters (make-hash-table :test 'equal))
          (tramp-rpc--probe-timeout 10)
+         (tramp-rpc--probe-foreign-master-grace 0.5)
          (result 'pending)
          probe)
     (unwind-protect
@@ -13687,8 +13691,11 @@ which alone would hide what shut the process down."
                   ((symbol-function 'tramp-rpc--ensure-controlmaster-directory) #'ignore)
                   ((symbol-function 'tramp-rpc--controlmaster-active-p)
                    (lambda (_vec) (file-exists-p socket)))
-                  ;; Like `ssh -N' with ControlPersist no: creates the socket,
-                  ;; then keeps running in the foreground.
+                  ((symbol-function 'tramp-rpc--controlmaster-master-pid)
+                   (lambda (_vec)
+                     (and (file-exists-p socket) (funcall master-pid-fn probe))))
+                  ;; Like `ssh -N' with ControlPersist no, or one that lost the
+                  ;; socket to another master: keeps running in the foreground.
                   ((symbol-function 'tramp-rpc--ssh-probe-command)
                    (lambda (_vec _socket-path)
                      (list "sh" "-c" (format "sleep 0.3; : > %s; exec sleep 30"
@@ -13698,11 +13705,31 @@ which alone would hide what shut the process down."
           (let ((deadline (+ (float-time) 5)))
             (while (and (eq result 'pending) (< (float-time) deadline))
               (accept-process-output nil 0.1)))
+          (list result probe (gethash socket tramp-rpc--owned-controlmasters)))
+      (delete-directory dir t))))
+
+(ert-deftest tramp-rpc-mock-test-persist-probe-succeeds-with-foreground-master ()
+  "With ControlPersist no the probe reports success while its master runs on."
+  (pcase-let ((`(,result ,probe ,owned)
+               (tramp-rpc-mock-test--run-probe #'process-id)))
+    (unwind-protect
+        (progn
           (should (eq result t))
           (should (process-live-p probe))
-          (should (eq (car (gethash socket tramp-rpc--owned-controlmasters)) probe)))
-      (when (process-live-p probe) (delete-process probe))
-      (delete-directory dir t))))
+          (should (eq (car owned) probe)))
+      (when (process-live-p probe) (delete-process probe)))))
+
+(ert-deftest tramp-rpc-mock-test-persist-probe-uses-foreign-master-unowned ()
+  "A probe that lost the socket to another master uses it without owning it."
+  (pcase-let ((`(,result ,probe ,owned)
+               (tramp-rpc-mock-test--run-probe
+                (lambda (probe) (1+ (process-id probe))))))
+    (unwind-protect
+        (progn
+          (should (eq result t))
+          (should-not (process-live-p probe))
+          (should-not owned))
+      (when (process-live-p probe) (delete-process probe)))))
 
 (ert-deftest tramp-rpc-mock-test-persist-probe-honors-user-ssh-options ()
   "Probe SSH command places user `tramp-rpc-ssh-options' before defaults."

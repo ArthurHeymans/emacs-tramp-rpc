@@ -1261,8 +1261,10 @@ Use the explicit SSH user when present; otherwise, consult the SSH
 configuration."
   (or (tramp-rpc--ssh-detail-user vec) (tramp-rpc--ssh-config-user vec)))
 
-(defun tramp-rpc--controlmaster-active-p (vec)
-  "Return non-nil if a ControlMaster connection is active for VEC."
+(defun tramp-rpc--controlmaster-check (vec &optional destination)
+  "Run `ssh -O check' on VEC's ControlMaster socket and return its exit code.
+Return nil when the socket does not exist.  DESTINATION is as for
+`call-process'."
   (let* ((route (tramp-rpc--analyze-route vec))
          (socket-path (tramp-rpc--controlmaster-socket-path vec))
          (host (tramp-rpc-route-host route))
@@ -1270,13 +1272,24 @@ configuration."
          (port (tramp-rpc-route-ssh-port route))
          (proxyjump (tramp-rpc-route-proxyjump route)))
     (and (file-exists-p socket-path)
-         ;; Check if the socket is actually usable via ssh -O check
-         (zerop (apply #'call-process "ssh" nil nil nil
-                       (append
-                        (tramp-rpc--ssh-identity-args user port proxyjump)
-                        (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
-                              "-O" "check"
-                              host)))))))
+         (apply #'call-process "ssh" nil destination nil
+                (append
+                 (tramp-rpc--ssh-identity-args user port proxyjump)
+                 (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
+                       "-O" "check"
+                       host))))))
+
+(defun tramp-rpc--controlmaster-active-p (vec)
+  "Return non-nil if a ControlMaster connection is active for VEC."
+  (eql (tramp-rpc--controlmaster-check vec) 0))
+
+(defun tramp-rpc--controlmaster-master-pid (vec)
+  "Return the PID of the ControlMaster answering on VEC's socket, or nil."
+  (with-temp-buffer
+    (and (eql (tramp-rpc--controlmaster-check vec t) 0)
+         (progn (goto-char (point-min))
+                (re-search-forward "(pid=\\([0-9]+\\))" nil t))
+         (string-to-number (match-string 1)))))
 
 (cl-defun tramp-rpc--establish-controlmaster (vec)
   "Establish a ControlMaster connection for VEC.
@@ -1656,6 +1669,10 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
 Generous because SSH authentication can fall back through several methods
 when an agent does not answer non-interactive requests.")
 
+(defconst tramp-rpc--probe-foreign-master-grace 2
+  "Seconds a probe may run while another process's master answers.
+Longer means the probe lost a race for the socket to another Emacs.")
+
 (defun tramp-rpc--ssh-probe-command (vec &optional socket-path)
   "Return an SSH command to test non-interactive login to VEC's host.
 With SOCKET-PATH the command establishes the ControlMaster there, so the
@@ -1696,7 +1713,7 @@ when CALLBACK has already been called."
       (progn (funcall callback t) nil)
     (let* ((socket-path (and tramp-rpc-use-controlmaster
                              (tramp-rpc--controlmaster-socket-path vec)))
-           done timer poll process)
+           done timer poll foreign-since process)
       (when socket-path
         (tramp-rpc--ensure-controlmaster-directory)
         ;; Not active, so stale: OpenSSH refuses to create a master on it.
@@ -1735,12 +1752,25 @@ when CALLBACK has already been called."
           (setq poll (run-at-time
                       0.5 0.5
                       (lambda ()
-                        (when (and (not done)
-                                   (process-live-p process)
-                                   (file-exists-p socket-path)
-                                   (tramp-rpc--controlmaster-active-p vec))
-                          (own-socket process)
-                          (finish t))))))
+                        (when-let* (((not done))
+                                    ((process-live-p process))
+                                    ((file-exists-p socket-path))
+                                    (master (tramp-rpc--controlmaster-master-pid vec)))
+                          (cond
+                           ((eql master (process-id process))
+                            (own-socket process)
+                            (finish t))
+                           ;; A forking master (timed ControlPersist) has its
+                           ;; own PID, and the probe exits at once to report
+                           ;; it.  A probe still running lost a race with
+                           ;; another Emacs's master: use that master without
+                           ;; claiming it.
+                           ((not foreign-since)
+                            (setq foreign-since (float-time)))
+                           ((> (- (float-time) foreign-since)
+                               tramp-rpc--probe-foreign-master-grace)
+                            (finish t)
+                            (delete-process process))))))))
         (setq timer (run-at-time tramp-rpc--probe-timeout nil
                                  (lambda ()
                                    (when (process-live-p process)

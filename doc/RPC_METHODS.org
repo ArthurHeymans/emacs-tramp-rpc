@@ -60,6 +60,8 @@ over SSH stdin/stdout.  Optional parameters are marked with =?=.  Task classes:
 | ~process.close_stdin~ | Control | ~pid~ | Close a managed process's stdin (send EOF). |
 | ~process.kill~ | Control | ~pid~, ~signal?~, ~reason?~ | Signal a managed process and reap its direct child. |
 | ~process.signal~ | Control | ~pid~, ~signal~ | Signal a positive OS PID permitted by the server's credentials. |
+| ~process.reattach~ | Control | ~processes?~, ~discarded?~, ~supersedes?~ | Resume output of processes from an earlier connection and terminate superseded daemons (daemon only). |
+| ~process.ack~ | Control | ~processes?~ | Acknowledge received pipe output and exits so the daemon can release them (daemon only). |
 
 ** PTY
 
@@ -75,6 +77,7 @@ over SSH stdin/stdout.  Optional parameters are marked with =?=.  Task classes:
 
 | Method | Class | Parameters | Description |
 |--------+-------+------------+-------------|
+| ~daemon.shutdown~ | Control | (none) | Terminate managed processes and stop the persistent daemon (daemon only). |
 | ~system.ping~ | Control | (none) | Lightweight liveness probe using reserved control capacity. |
 | ~system.info~ | General | (none) | Return server protocol revision, capabilities, and remote host info. |
 | ~system.statvfs~ | General | ~path~ | Return filesystem capacity information (~statvfs~). |
