@@ -1619,10 +1619,16 @@ When FEATURE is non-nil, only install handlers for that feature
 
 (defun tramp-rpc-magit-unload-function ()
   "Unload function for tramp-rpc-magit.
-Removes handlers."
+Removes handlers and internal hook callbacks."
   ;; Remove all handlers.
   (tramp-rpc-magit-disable)
   (tramp-rpc-projectile-disable)
+  (remove-hook 'tramp-rpc-connection-invalidate-functions
+               #'tramp-rpc-magit--clear-status-cache-for-connection)
+  (remove-hook 'tramp-rpc-fs-events-functions
+               #'tramp-rpc-magit--clear-status-cache-for-paths)
+  (remove-hook 'tramp-rpc-cache-invalidate-functions
+               #'tramp-rpc-magit--cache-invalidated)
   (remove-hook 'tramp-rpc-file-exists-cache-functions
                #'tramp-rpc-magit--file-exists-p)
   (when (eq tramp-rpc-process-file-cache-lookup-function
@@ -1672,22 +1678,23 @@ is nil and the command is `git update-index --refresh', trigger a prefetch."
         (tramp-rpc-magit--clear-status-cache-for-connection vec)
         (tramp-rpc-magit--prefetch directory)))))
 
-;; Prefetched status output is keyed by connection and stale as soon as the
-;; server reports a change or the connection is retired.  Ancestor scans
-;; follow the file metadata they were derived from.  These internal callbacks
-;; keep standalone module use correct; they do not enable the Magit integration.
+;; Register callbacks on package-internal hooks defined in tramp-rpc-transport
+;; and tramp-rpc-cache so prefetched status output is invalidated when the
+;; server reports a change or the connection is retired, and ancestor scans
+;; follow the file metadata they were derived from, without circular requires.
+;; Use depth 90 to run late; these hooks are global.
 (add-hook 'tramp-rpc-connection-invalidate-functions
-          #'tramp-rpc-magit--clear-status-cache-for-connection t)
+          #'tramp-rpc-magit--clear-status-cache-for-connection 90)
 (add-hook 'tramp-rpc-fs-events-functions
-          #'tramp-rpc-magit--clear-status-cache-for-paths t)
+          #'tramp-rpc-magit--clear-status-cache-for-paths 90)
 (add-hook 'tramp-rpc-cache-invalidate-functions
-          #'tramp-rpc-magit--cache-invalidated t)
+          #'tramp-rpc-magit--cache-invalidated 90)
 (add-hook 'tramp-rpc-file-exists-cache-functions
-          #'tramp-rpc-magit--file-exists-p t)
+          #'tramp-rpc-magit--file-exists-p 90)
 (setq tramp-rpc-process-file-cache-lookup-function
       #'tramp-rpc-magit--process-cache-lookup)
 (add-hook 'tramp-rpc-process-file-after-run-functions
-          #'tramp-rpc-magit--process-file-after-run t)
+          #'tramp-rpc-magit--process-file-after-run 90)
 
 (provide 'tramp-rpc-magit)
 ;;; tramp-rpc-magit.el ends here

@@ -404,14 +404,29 @@ FLAGS controls the requested operation."
        (gethash descriptor tramp-rpc--file-notify-descriptors)
        t))
 
-;; Internal transport teardown and fs.events hooks.
-;; These are backend lifecycle wiring, not opt-in editor integrations.
+(defun tramp-rpc-notify-unload-function ()
+  "Unload function for tramp-rpc-notify.
+Cleans up active file-notify descriptors and removes internal hook callbacks."
+  (tramp-rpc--cleanup-file-notify-for-connection)
+  (remove-hook 'tramp-rpc-transport-cleanup-functions
+               #'tramp-rpc--cleanup-file-notify-for-connection)
+  (remove-hook 'tramp-rpc-fs-event-dispatch-functions
+               #'tramp-rpc--file-notify-dispatch)
+  (remove-hook 'tramp-rpc-fs-rescan-functions
+               #'tramp-rpc--file-notify-dispatch-rescan)
+  ;; Return nil to allow normal unload to proceed
+  nil)
+
+;; Register callbacks on package-internal hooks defined in tramp-rpc-transport
+;; and tramp-rpc-cache so file-notify descriptors follow transport teardown and
+;; fs.events without circular requires.  Use depth 90 to run late; these hooks
+;; are global.
 (add-hook 'tramp-rpc-transport-cleanup-functions
-          #'tramp-rpc--cleanup-file-notify-for-connection t)
+          #'tramp-rpc--cleanup-file-notify-for-connection 90)
 (add-hook 'tramp-rpc-fs-event-dispatch-functions
-          #'tramp-rpc--file-notify-dispatch t)
+          #'tramp-rpc--file-notify-dispatch 90)
 (add-hook 'tramp-rpc-fs-rescan-functions
-          #'tramp-rpc--file-notify-dispatch-rescan t)
+          #'tramp-rpc--file-notify-dispatch-rescan 90)
 
 (provide 'tramp-rpc-notify)
 ;;; tramp-rpc-notify.el ends here
