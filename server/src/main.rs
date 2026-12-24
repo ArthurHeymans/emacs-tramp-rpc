@@ -19,7 +19,7 @@ mod protocol;
 mod watcher;
 
 use output::{FrameWriter, encode_framed};
-use protocol::{Method, Request, RequestId, Response, RpcError};
+use protocol::{Method, PostSendAction, Request, RequestId, Response, RpcError};
 use rmpv::Value;
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -361,6 +361,11 @@ fn spawn_request<W>(
         let outcome = handlers::dispatch(request).await;
         if write_response(&writer, &outcome.response).await.is_err() {
             writer.close();
+            // A client may close right after asking for shutdown; the request
+            // was received, so honour it even though its reply is lost.
+            if let Some(post_send @ PostSendAction::RequestDaemonShutdown) = outcome.post_send {
+                handlers::run_post_send(post_send).await;
+            }
             return;
         }
         if let Some(post_send) = outcome.post_send {

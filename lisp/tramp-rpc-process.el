@@ -852,8 +852,15 @@ and claimed by `tramp-rpc--register-managed-process'."
       ;; transport were handled then; a PTY whose exit is recorded may still
       ;; be draining its final output.
       (unless (tramp-rpc-remote-process-remote-exited remote)
-        (tramp-rpc--release-managed-process local-process remote)
-        (tramp-rpc--forget-write-queue local-process remote)))))
+        (if (and (not (tramp-rpc--remote-process-pty-p remote))
+                 (tramp-rpc--suspend-on-loss-p transport))
+            ;; The daemon still runs the process: keep it for reattach.
+            (progn
+              (tramp-rpc--suspend-relay local-process remote)
+              (tramp-rpc--persist-schedule-reconnect
+               (tramp-rpc-remote-process-vec remote)))
+          (tramp-rpc--release-managed-process local-process remote)
+          (tramp-rpc--forget-write-queue local-process remote))))))
 
 (defun tramp-rpc--find-notification-process (connection pid)
   "Find the live relay for remote PID on exact CONNECTION generation in O(1)."
@@ -865,12 +872,14 @@ and claimed by `tramp-rpc--register-managed-process'."
 (defun tramp-rpc--handle-process-output-notification (local-process params)
   "Queue output PARAMS for pipe relay LOCAL-PROCESS.
 A persistent server numbers output with `seq'; the last one received is the
-point where a reattach resumes, and anything at or before it is a replay
-already delivered."
+point where a reattach resumes.  Anything at or before it is a replay
+already delivered.  Anything after the next one is ahead of output that
+was missed while a reattach was pending; the reattach replays it, so it is
+dropped too rather than skipping the missed output."
   (when-let* ((info (gethash local-process tramp-rpc--managed-processes))
               ((or (not (integerp (alist-get 'seq params)))
-                   (> (alist-get 'seq params)
-                      (or (tramp-rpc-remote-process-last-seq info) 0)))))
+                   (= (alist-get 'seq params)
+                      (1+ (or (tramp-rpc-remote-process-last-seq info) 0))))))
     (when-let* ((seq (alist-get 'seq params))
                 ((integerp seq)))
       (setf (tramp-rpc-remote-process-last-seq info) seq)
@@ -939,7 +948,9 @@ relay, waits until every chunk is written."
         (let (item)
           (while (setq item (tramp-rpc--take-pending
                              local-process :pending-output))
-            (funcall deliver item))
+            ;; One chunk that cannot be written must not strand the rest
+            ;; and the exit behind it.
+            (tramp-rpc--best-effort (funcall deliver item)))
           (when (setq item (tramp-rpc--take-pending
                             local-process :pending-exit))
             (funcall finish item)))
@@ -2674,10 +2685,14 @@ Removes internal transport hook callbacks and cleans up managed processes."
              (tramp-rpc--queue-pty-delivery
               local-process nil (alist-get 'exit_code params) t
               (alist-get 'signal params))
-           (tramp-rpc--persist-note-received local-process nil t)
-           (tramp-rpc--queue-process-exit
-            local-process (alist-get 'exit_code params)
-            (alist-get 'signal params))))))))
+           ;; An exit ahead of missed output is replayed after it.
+           (unless (and (integerp (alist-get 'seq params))
+                        (> (alist-get 'seq params)
+                           (or (tramp-rpc-remote-process-last-seq info) 0)))
+             (tramp-rpc--persist-note-received local-process nil t)
+             (tramp-rpc--queue-process-exit
+              local-process (alist-get 'exit_code params)
+              (alist-get 'signal params)))))))))
 
 (defun tramp-rpc--handle-process-notification (process method params)
   "Dispatch process notification METHOD with PARAMS received on PROCESS.

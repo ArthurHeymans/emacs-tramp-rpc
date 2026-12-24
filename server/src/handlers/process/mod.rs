@@ -255,10 +255,22 @@ struct ProcessRegistry {
     processes: StdMutex<HashMap<u32, ManagedProcess>>,
 }
 
+/// A per-server starting PID, so that a client holding a PID of a daemon
+/// that died cannot take a process of its successor for its own.
+fn first_pid() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let mixed = (std::process::id() ^ nanos).wrapping_mul(0x9E37_79B9);
+    // Leave room below u32::MAX for the PIDs handed out afterwards.
+    1 + mixed % (u32::MAX / 2)
+}
+
 impl ProcessRegistry {
     fn new() -> Self {
         Self {
-            next_pid: AtomicU32::new(1),
+            next_pid: AtomicU32::new(first_pid()),
             processes: StdMutex::new(HashMap::new()),
         }
     }

@@ -14229,6 +14229,81 @@ A caller that retries it would otherwise deliver it twice."
         (should (assoc "process.close_stdin" callbacks))
         (tramp-rpc--write-remote-process vec 7 "more" relay)))))
 
+(ert-deftest tramp-rpc-mock-test-persist-output-gap-and-early-exit-wait-for-replay ()
+  "Output past a missed chunk, and an exit before it, wait for the replay.
+Accepting them would move the resume point past the missed chunk, and
+the exit would close the relay before it arrives."
+  (tramp-rpc-mock-test--with-persist ((transport "persist-transport")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-gap:/tmp/"))
+           (_conn (tramp-rpc-mock-test--transport transport vec nil t))
+           (info nil)
+           exits)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport :last-seq 1)
+      (setq info (gethash relay tramp-rpc--managed-processes))
+      (cl-letf (((symbol-function 'tramp-rpc--persist-note-received) #'ignore)
+                ((symbol-function 'tramp-rpc--queue-process-output) #'ignore)
+                ((symbol-function 'tramp-rpc--queue-process-exit)
+                 (lambda (_proc code &rest _) (push code exits))))
+        (cl-flet ((output (seq)
+                    (tramp-rpc--dispatch-process-notification
+                     relay "process.output"
+                     `((pid . 7) (seq . ,seq) (stdout . "x"))))
+                  (exit (seq)
+                    (tramp-rpc--dispatch-process-notification
+                     relay "process.exit"
+                     `((pid . 7) (seq . ,seq) (exit_code . 0)))))
+          (output 3)
+          (exit 3)
+          (should (= (tramp-rpc-remote-process-last-seq info) 1))
+          (should-not exits)
+          ;; The reattach replays from the resume point.
+          (output 2)
+          (output 3)
+          (exit 3)
+          (should (= (tramp-rpc-remote-process-last-seq info) 3))
+          (should (equal exits '(0))))))))
+
+(ert-deftest tramp-rpc-mock-test-persist-late-registration-on-dead-transport-suspends ()
+  "A process registered after its persistent transport died is kept for reattach."
+  (tramp-rpc-mock-test--with-persist ((transport "persist-transport")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-late:/tmp/"))
+           (conn (tramp-rpc-mock-test--transport transport vec :transport-death t))
+           scheduled)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (setf (tramp-rpc-connection-transport-dead conn) t)
+      (cl-letf (((symbol-function 'tramp-rpc--persist-schedule-reconnect)
+                 (lambda (v &rest _) (setq scheduled v))))
+        (tramp-rpc--register-managed-process relay))
+      (should (process-live-p relay))
+      (should (process-get relay :tramp-rpc-suspended))
+      (should (gethash relay tramp-rpc--managed-processes))
+      (should (eq scheduled vec)))))
+
+(ert-deftest tramp-rpc-mock-test-failed-output-chunk-does-not-strand-the-rest ()
+  "A chunk that cannot be written does not stop later output and the exit."
+  (tramp-rpc-mock-test--with-persist ((transport "persist-transport")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:deliver-error:/tmp/"))
+           (_conn (tramp-rpc-mock-test--transport transport vec nil))
+           delivered exited)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (cl-letf (((symbol-function 'tramp-rpc--schedule-process-timer) #'ignore)
+                ((symbol-function 'tramp-rpc--deliver-process-output)
+                 (lambda (_proc stdout &rest _)
+                   (if (equal stdout "bad")
+                       (error "Process not running")
+                     (push stdout delivered))))
+                ((symbol-function 'tramp-rpc--handle-process-exit)
+                 (lambda (&rest _) (setq exited t))))
+        (tramp-rpc--queue-process-output relay "bad" nil nil)
+        (tramp-rpc--queue-process-output relay "good" nil nil)
+        (tramp-rpc--queue-process-exit relay 0)
+        (tramp-rpc--deliver-pending-output relay))
+      (should (equal delivered '("good")))
+      (should exited))))
+
 (ert-deftest tramp-rpc-mock-test-persist-write-during-replay-goes-last ()
   "A write made while saved writes are replayed is sent after all of them.
 Sending a saved write can run timers.  The daemon skips a sequence number

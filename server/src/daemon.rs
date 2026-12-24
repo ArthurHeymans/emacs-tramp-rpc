@@ -632,8 +632,10 @@ fn terminate_replaced_proxy(pid: i32, session_id: &str) {
 /// the next connection.  When REPLACED_IN names the session, the connection
 /// was replaced by a new client and its proxy is terminated as well.
 async fn end_session(mut session: Session, replaced_in: Option<&str>) {
-    detach_notification_writer();
+    // Close first: detaching stops the sender mid-frame, and a response
+    // waiting for the writer must not be written into that frame.
     session.writer.close();
+    detach_notification_writer();
     if tokio::time::timeout(SESSION_END_WAIT, &mut session.task)
         .await
         .is_err()

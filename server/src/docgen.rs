@@ -78,7 +78,7 @@ const NOTIFICATIONS: &[(&str, &str)] = &[
     ),
     (
         "process.exit",
-        "Final ~exit_code~ and terminating ~signal~ when a managed process exits.",
+        "Final ~exit_code~ and terminating ~signal~ when a managed process exits; a persistent server adds the ~seq~ of the last output before it.",
     ),
 ];
 

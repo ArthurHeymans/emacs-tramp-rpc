@@ -631,6 +631,55 @@ fn shutdown_terminates_processes_and_removes_the_socket() {
 }
 
 #[test]
+fn shutdown_is_honoured_when_the_client_closes_at_once() {
+    let home = Home::new();
+    let sid = "shutclose";
+    let mut client = Client::connect(&home, sid);
+    client.call("system.info", Value::Nil);
+    start(&mut client, "sleep 30");
+    let daemon = home.daemon_pid(sid).expect("daemon pid file");
+    client.send("daemon.shutdown", Value::Nil);
+    drop(client.stdin.take());
+
+    let deadline = Instant::now() + WAIT;
+    while unsafe { libc::kill(daemon, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(unsafe { libc::kill(daemon, 0) }, 0, "daemon exited");
+}
+
+#[test]
+fn sigkill_cancelled_by_a_lost_connection_still_kills_and_reports() {
+    let home = Home::new();
+    let sid = "killcancel";
+    let mut client = Client::connect(&home, sid);
+    client.call("system.info", Value::Nil);
+    // Each SIGTERM to a process that ignores it holds the process for a
+    // while, so the SIGKILL request is still running when the proxy dies.
+    let pid = start(&mut client, "trap '' TERM; while :; do sleep 0.1; done");
+    std::thread::sleep(Duration::from_millis(200));
+    for signal in [15, 15, 9] {
+        client.send(
+            "process.kill",
+            map(&[("pid", pid.into()), ("signal", signal.into())]),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    client.kill();
+
+    let mut client = Client::connect(&home, sid);
+    reattach(&mut client, &[(pid, 0)]);
+    let exit = client
+        .until_exit(pid)
+        .unwrap_or_else(|| panic!("no exit after reattach:\n{}", home.log(sid)));
+    assert_eq!(
+        field(field(&exit, "params").expect("params"), "signal").and_then(Value::as_u64),
+        Some(9),
+        "{exit:?}"
+    );
+}
+
+#[test]
 fn kills_are_logged_with_reason_and_exit_signal() {
     let home = Home::new();
     let sid = "killog";

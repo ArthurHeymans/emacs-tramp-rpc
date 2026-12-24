@@ -97,7 +97,8 @@ pub(super) struct OutputLog {
 
 enum Delivery {
     Output(u64, Vec<u8>, Vec<u8>),
-    Exit(Option<ExitStatus>),
+    /// The exit status, and the sequence of the last output before it.
+    Exit(Option<ExitStatus>, u64),
 }
 
 impl OutputLog {
@@ -178,7 +179,9 @@ impl OutputLog {
             ));
         }
         match state.finished {
-            Some(status) if !state.exit_sent => Some((epoch, Delivery::Exit(status))),
+            Some(status) if !state.exit_sent => {
+                Some((epoch, Delivery::Exit(status, state.next_seq - 1)))
+            }
             _ => None,
         }
     }
@@ -205,7 +208,7 @@ impl OutputLog {
                     self.space.notify_one();
                 }
             }
-            Delivery::Exit(_) => state.exit_sent = true,
+            Delivery::Exit(..) => state.exit_sent = true,
         }
     }
 
@@ -367,8 +370,14 @@ async fn deliver(writer: &WriterHandle, generation: u64) {
                     };
                     write_notification(writer, "process.output", params).await
                 }
-                Delivery::Exit(status) => {
-                    write_notification(writer, "process.exit", exit_params(pid, *status)).await
+                Delivery::Exit(status, last_seq) => {
+                    // The client holds back an exit that overtook output it
+                    // has not received; the reattach replays both.
+                    let mut params = exit_params(pid, *status);
+                    if let Value::Map(pairs) = &mut params {
+                        pairs.push((Value::String("seq".into()), Value::from(*last_seq)));
+                    }
+                    write_notification(writer, "process.exit", params).await
                 }
             };
             if written.is_err() {
@@ -572,7 +581,8 @@ mod tests {
         assert!(log.next_delivery(1).is_none());
         log.finish(None);
         let (e3, exit) = log.next_delivery(1).expect("exit");
-        assert!(matches!(exit, Delivery::Exit(None)));
+        // The exit names the last output before it.
+        assert!(matches!(exit, Delivery::Exit(None, 2)));
         log.mark_sent(1, e3, &exit);
         assert!(log.next_delivery(1).is_none());
     }
@@ -596,7 +606,7 @@ mod tests {
         while let Some((epoch, delivery)) = log.next_delivery(2) {
             match &delivery {
                 Delivery::Output(seq, ..) => seqs.push(*seq),
-                Delivery::Exit(_) => exit = true,
+                Delivery::Exit(..) => exit = true,
             }
             log.mark_sent(2, epoch, &delivery);
         }

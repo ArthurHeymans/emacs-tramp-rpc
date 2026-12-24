@@ -603,9 +603,17 @@ pub async fn write(params: Value) -> HandlerResult {
                 "written" => data.len()
             });
         }
-        if let Some((partial_seq, partial_written)) = progress.partial
-            && partial_seq == seq
-        {
+        if let Some((partial_seq, partial_written)) = progress.partial {
+            if partial_seq != seq {
+                // Accepting it would make the replay of the interrupted
+                // write look already done and lose its remaining bytes.
+                return Err(RpcError::process_error_with_kind(
+                    format!(
+                        "Write {seq} arrived before the rest of interrupted write {partial_seq}"
+                    ),
+                    "write_out_of_order",
+                ));
+            }
             written = partial_written.min(data.len());
         }
     }
@@ -1188,11 +1196,28 @@ pub async fn kill(params: Value) -> HandlerResult {
             .is_teardown()
             .then(|| managed.claim_teardown(params.pid))
     };
+    // Once the claim is taken nothing else may stop or report this process,
+    // so finish in a task the transport's end cannot cancel.
+    let pid = params.pid;
+    tokio::spawn(async move { finish_kill(pid, termination, claim).await })
+        .await
+        .unwrap_or_else(|error| {
+            Err(RpcError::process_error(format!(
+                "Killing process {pid} failed: {error}"
+            )))
+        })
+}
+
+async fn finish_kill(
+    pid: u32,
+    termination: Termination,
+    claim: Option<super::TeardownClaim>,
+) -> HandlerResult {
     let teardown = match claim {
         Some(claim) => Some(claim.stop_push().await),
         None => None,
     };
-    match terminate_pipe_process(params.pid, termination).await {
+    match terminate_pipe_process(pid, termination).await {
         // SIGKILL removed the entry, so no push task can report this exit.
         // Only the caller that still owned the registry entry reports it.
         Ok(true) => {
@@ -1201,16 +1226,16 @@ pub async fn kill(params: Value) -> HandlerResult {
                 // In persistent mode the exit goes through the output log, so
                 // unacked output is delivered before it and it is replayed on
                 // reconnect if this transport is dying.
-                if let Some(log) = persist::log_for(params.pid) {
+                if let Some(log) = persist::log_for(pid) {
                     crate::daemon::daemon_log!(
                         "process.exit: pid={} {}",
-                        params.pid,
+                        pid,
                         super::push::describe_exit(Some(status))
                     );
                     log.finish(Some(status));
                     persist::wake_sender();
                 } else {
-                    send_exit_notification(params.pid, Some(status)).await;
+                    send_exit_notification(pid, Some(status)).await;
                 }
             }
         }

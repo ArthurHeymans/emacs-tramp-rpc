@@ -108,4 +108,4 @@ Notifications carry no request =id= and are pushed asynchronously by the server:
 |--------------+-------------|
 | ~fs.events~ | Batched filesystem change events from watched directories (or ~rescan~). |
 | ~process.output~ | Streamed ~stdout~ / ~stderr~ bytes for a managed pipe or PTY process. |
-| ~process.exit~ | Final ~exit_code~ and terminating ~signal~ when a managed process exits. |
+| ~process.exit~ | Final ~exit_code~ and terminating ~signal~ when a managed process exits; a persistent server adds the ~seq~ of the last output before it. |
