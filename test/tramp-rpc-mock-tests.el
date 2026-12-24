@@ -14208,6 +14208,29 @@ A caller that retries it would otherwise deliver it twice."
                              (process-get relay :tramp-rpc-suspended-writes))
                      '((1 "AAA" nil) (2 nil t)))))))
 
+(ert-deftest tramp-rpc-mock-test-eof-succeeds-when-process-exit-forgets-queue ()
+  "EOF succeeds when the process exits and its finished queue is removed.
+Closing stdin often ends the process, and its exit removes the queue
+while `process-send-eof' still waits."
+  (tramp-rpc-mock-test--with-persist ((transport "persist-transport")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:eof-exit:/tmp/"))
+           (conn (tramp-rpc-mock-test--transport transport vec nil))
+           callback)
+      (tramp-rpc-mock-test--track-relay relay vec 7 transport)
+      (cl-letf (((symbol-function 'tramp-rpc--get-connection)
+                 (lambda (_vec) conn))
+                ((symbol-function 'tramp-rpc--call-async)
+                 (lambda (_vec _method _params cb _conn) (setq callback cb)))
+                ((symbol-function 'accept-process-output)
+                 (lambda (&rest _)
+                   (when callback
+                     (funcall (prog1 callback (setq callback nil)) '(:result t))
+                     ;; The child exits on EOF and its relay is released.
+                     (tramp-rpc--forget-write-queue
+                      relay (gethash relay tramp-rpc--managed-processes))))))
+        (should-not (tramp-rpc--close-remote-stdin vec 7 relay))))))
+
 (ert-deftest tramp-rpc-mock-test-eof-timeout-keeps-queue-draining ()
   "An EOF that times out behind a slow write is still sent once it finishes."
   (tramp-rpc-mock-test--with-persist ((transport "persist-transport")

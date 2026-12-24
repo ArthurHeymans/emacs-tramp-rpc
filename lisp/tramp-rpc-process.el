@@ -648,15 +648,21 @@ OWNER-PROCESS owns the request."
                       (tramp-rpc-write-queue-pending queue))
                   (< (float-time) deadline)))
       (accept-process-output nil 0.01))
-    ;; Cleanup removed or replaced the queue while waiting: its writes were
-    ;; neither confirmed nor are they still queued here.
+    ;; Cleanup removed or replaced the queue while waiting.  A queue that had
+    ;; finished is also removed when its process exits, which is success;
+    ;; one with writes still out lost them.
     (when (and started
                (not (eq started (gethash queue-key tramp-rpc--process-write-queues))))
-      (tramp-rpc--signal-process-write-failure
-       (list :failure
-             (list :reason :connection-replaced
-                   :pending-bytes
-                   (tramp-rpc--process-write-queue-pending-bytes started)))))
+      (cond
+       ((tramp-rpc-write-queue-failure started)
+        (tramp-rpc--signal-process-write-failure started))
+       ((or (tramp-rpc-write-queue-writing started)
+            (tramp-rpc-write-queue-pending started))
+        (tramp-rpc--signal-process-write-failure
+         (list :failure
+               (list :reason :connection-replaced
+                     :pending-bytes
+                     (tramp-rpc--process-write-queue-pending-bytes started)))))))
     (when-let* ((queue (gethash queue-key tramp-rpc--process-write-queues)))
       (cond
        ((not (tramp-rpc--process-write-queue-current-p queue))
