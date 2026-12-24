@@ -738,14 +738,29 @@ a quit.  Only an ambiguously framed write retires the generation; see
   "Write request frame BYTES to generation CONN for VEC.
 EVENT describes the interrupted operation for transport diagnostics.
 A user quit inside the write leaves frame delivery ambiguous, so the
-generation is retired.  Quits before or after a complete write keep the
-transport usable and must not disconnect its other users."
-  (condition-case interrupted
-      (process-send-string (tramp-rpc-connection-process conn) bytes)
-    (quit
-     (tramp-rpc--invalidate-interrupted-connection
-      (tramp-rpc-connection-process conn) vec event)
-     (signal (car interrupted) (cdr interrupted)))))
+generation is retired.  So does a throw out of the write, such as from
+`while-no-input' or `with-timeout': otherwise the caller's request is
+neither answered nor failed.  Quits before or after a complete write keep
+the transport usable and must not disconnect its other users."
+  ;; Only a throw leaves both flags unset.  A quit deferred until after a
+  ;; complete write is caught by the outer handler and keeps the transport.
+  (let (finished signaled)
+    (unwind-protect
+        (condition-case outer
+            (progn
+              (condition-case interrupted
+                  (process-send-string (tramp-rpc-connection-process conn) bytes)
+                (quit
+                 (tramp-rpc--invalidate-interrupted-connection
+                  (tramp-rpc-connection-process conn) vec event)
+                 (signal (car interrupted) (cdr interrupted))))
+              (setq finished t))
+          (t
+           (setq signaled t)
+           (signal (car outer) (cdr outer))))
+      (unless (or finished signaled)
+        (tramp-rpc--invalidate-interrupted-connection
+         (tramp-rpc-connection-process conn) vec event)))))
 
 (defun tramp-rpc--claim-connection-generation (process vec event reason)
   "Claim PROCESS as a dead generation and detach it from VEC's connection table.
@@ -2428,11 +2443,9 @@ MAX-BYTES limits the number of bytes returned."
 
 (defmacro tramp-rpc--with-suspended-timers-preserving-process-timers (&rest body)
   "Run BODY with external timers suspended, preserving new process timers.
-Reactivation assumes no enclosing `with-tramp-suspended-timers' is still
-in effect when BODY exits, because the restored timers would land in that
-outer binding of `timer-list' and be discarded again.  The RPC wait loops
-satisfy this: they accept output with JUST-THIS-ONE, so no other
-connection's filter, and therefore no nested wait, can run inside BODY."
+Sentinels run inside BODY and can start a nested wait.  Timers it restores
+land in the enclosing wait's `timer-list', so they are also handed to the
+enclosing recorder, which restores them again when that wait ends."
   (declare (indent 0) (debug t))
   (let ((recorded (make-symbol "recorded-process-timers")))
     `(let (,recorded)
@@ -2442,12 +2455,14 @@ connection's filter, and therefore no nested wait, can run inside BODY."
                     (push timer-state ,recorded))))
              (with-tramp-suspended-timers
                ,@body))
-         (dolist (timer-state ,recorded)
+         (dolist (timer-state (nreverse ,recorded))
            (pcase-let ((`(,timer ,current-p) timer-state))
              (when (and (timerp timer)
                         (not (memq timer timer-list))
                         (funcall current-p))
-               (timer-activate timer))))))))
+               (timer-activate timer)
+               (when tramp-rpc--process-timer-recorder
+                 (apply tramp-rpc--process-timer-recorder timer-state)))))))))
 
 (defun tramp-rpc--wait-for-response-ids (conn ids timeout poll-interval label)
   "Wait for IDS from generation CONN and return response state.

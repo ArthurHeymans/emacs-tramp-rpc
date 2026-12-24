@@ -289,6 +289,18 @@ reschedule itself."
                                 current))))))
       timer)))
 
+(defun tramp-rpc--run-at-time (delay function &optional wanted-p)
+  "Call FUNCTION after DELAY seconds, even if scheduled in an RPC wait.
+The wait suspends timers by binding `timer-list', so a plain timer made
+in it is dropped when the wait ends.  WANTED-P, if non-nil, is called
+with the timer then and decides whether it is still needed."
+  (let ((timer (run-at-time delay nil function)))
+    (when tramp-rpc--process-timer-recorder
+      (funcall tramp-rpc--process-timer-recorder
+               timer
+               (if wanted-p (lambda () (funcall wanted-p timer)) #'always)))
+    timer))
+
 (defun tramp-rpc--cancel-process-timers (process)
   "Cancel and clear PROCESS's delivery timer."
   (when-let* ((remote (or (gethash process tramp-rpc--managed-processes)
@@ -561,9 +573,12 @@ previously assigned sequence number when replaying after reconnect."
                  ,@(when seq `((seq . ,seq))))
                (lambda (response)
                  ;; Cleanup may have removed the queue while this response was
-                 ;; in flight.  Never recreate it or affect another generation.
+                 ;; in flight, or a reattach on the same connection replaced
+                 ;; it with one of the same key.  Never recreate it or affect
+                 ;; another queue.
                  (when-let* ((q (gethash queue-key
-                                         tramp-rpc--process-write-queues)))
+                                         tramp-rpc--process-write-queues))
+                             ((eq q queue)))
                    (cond
                     ((not (tramp-rpc--process-write-queue-current-p q))
                      (tramp-rpc--process-write-queue-fail q :connection-replaced))
@@ -577,8 +592,13 @@ previously assigned sequence number when replaying after reconnect."
                             (tramp-rpc-write-queue-pending q) item)
                            (tramp-rpc-write-queue-current q) nil
                            (tramp-rpc-write-queue-current-seq q) nil)
-                     (run-at-time tramp-rpc--server-busy-retry-delay nil
-                                  #'tramp-rpc--process-write-queue queue-key))
+                     (tramp-rpc--run-at-time
+                      tramp-rpc--server-busy-retry-delay
+                      (lambda ()
+                        (when (eq (gethash queue-key
+                                           tramp-rpc--process-write-queues)
+                                  queue)
+                          (tramp-rpc--process-write-queue queue-key)))))
                     ((plist-get response :error)
                      (tramp-rpc--process-write-queue-fail
                       q :rpc-error (plist-get response :error)))
@@ -589,8 +609,13 @@ previously assigned sequence number when replaying after reconnect."
                      (tramp-rpc--process-write-queue queue-key)))))
                (tramp-rpc-write-queue-connection queue))
             (error
-             (when-let* ((q (gethash queue-key tramp-rpc--process-write-queues)))
-               (tramp-rpc--process-write-queue-fail q :send-error err))
+             (when-let* ((q (gethash queue-key tramp-rpc--process-write-queues))
+                         ((eq q queue)))
+               (tramp-rpc--process-write-queue-fail q :send-error err)
+               ;; The caller is told this write failed, so a later
+               ;; reattach must not replay it as well.
+               (setf (tramp-rpc-write-queue-current q) nil
+                     (tramp-rpc-write-queue-current-seq q) nil))
              (signal (car err) (cdr err))))))))))
 
 (defun tramp-rpc--drain-write-queue (vec pid &optional owner-process)
@@ -1084,9 +1109,9 @@ update in progress."
   (tramp-rpc--pipe-process-sentinel
    process event (tramp-rpc--user-sentinel process))
   (when (memq (process-status process) '(exit signal))
-    (run-at-time 0 nil (lambda ()
-                         (unless (process-live-p process)
-                           (tramp-rpc--best-effort (delete-process process)))))))
+    (tramp-rpc--run-at-time 0 (lambda ()
+                                (unless (process-live-p process)
+                                  (tramp-rpc--best-effort (delete-process process)))))))
 
 ;; ============================================================================
 ;; Coding helper
@@ -1694,8 +1719,8 @@ not run; it is sent again, with the newest pending size, up to
                       (< (or attempt 0) tramp-rpc--pty-resize-busy-retries))
                  ;; Stay in flight so newer sizes keep coalescing, and send
                  ;; whichever size is newest when the retry fires.
-                 (run-at-time
-                  tramp-rpc--server-busy-retry-delay nil
+                 (tramp-rpc--run-at-time
+                  tramp-rpc--server-busy-retry-delay
                   (lambda ()
                     (let ((size (or (tramp-rpc-remote-process-pending-resize remote)
                                     (cons cols rows))))
@@ -2085,9 +2110,12 @@ after reattach rather than silently dropped."
   "Replay stdin writes saved when LOCAL-PROCESS was suspended."
   ;; Drop each write only once it is queued, so a failed replay saves the
   ;; rest again on suspension.  Sending can run timers that save more writes,
-  ;; so read the list again for each one.
-  (let (item)
-    (while (and (process-live-p local-process)
+  ;; so read the list again for each one.  It can also run a sentinel that
+  ;; suspends the relay again, saving the write being sent: then stop.
+  (let ((connection (tramp-rpc--owner-connection local-process))
+        item stop)
+    (while (and (not stop)
+                (process-live-p local-process)
                 (setq item (car (process-get local-process
                                              :tramp-rpc-suspended-writes))))
       (tramp-rpc--write-remote-process
@@ -2096,9 +2124,12 @@ after reattach rather than silently dropped."
        (plist-get item :data)
        local-process
        (plist-get item :seq))
-      (process-put local-process :tramp-rpc-suspended-writes
-                   (delq item (process-get local-process
-                                           :tramp-rpc-suspended-writes))))))
+      (if (or (process-get local-process :tramp-rpc-suspended)
+              (not (eq connection (tramp-rpc--owner-connection local-process))))
+          (setq stop t)
+        (process-put local-process :tramp-rpc-suspended-writes
+                     (delq item (process-get local-process
+                                             :tramp-rpc-suspended-writes)))))))
 
 (defconst tramp-rpc--persist-ack-delay 0.5
   "Seconds to batch output acknowledgements before sending them.")
@@ -2135,7 +2166,9 @@ connection that then died are replayed on reattach instead of lost."
   "Send pending acknowledgements in DELAY seconds unless already scheduled."
   (unless tramp-rpc--persist-ack-timer
     (setq tramp-rpc--persist-ack-timer
-          (run-at-time delay nil #'tramp-rpc--persist-send-acks))))
+          (tramp-rpc--run-at-time
+           delay #'tramp-rpc--persist-send-acks
+           (lambda (timer) (eq timer tramp-rpc--persist-ack-timer))))))
 
 (defun tramp-rpc--persist-requeue-acks (transport acks)
   "Merge unconfirmed ACKS for TRANSPORT back into the pending ones.
@@ -2299,78 +2332,84 @@ reconnection is retried."
       ;; Replayed output follows the response; route it to the relays first.
       (dolist (relay relays)
         (tramp-rpc--attach-relay relay connection))
-      (condition-case err
-          (let* ((entries
-                  (mapcar (lambda (relay)
-                            (let ((info (gethash relay tramp-rpc--managed-processes)))
-                              `((pid . ,(tramp-rpc-remote-process-pid info))
-                                (since . ,(or (and info
-                                                   (tramp-rpc-remote-process-last-seq info))
-                                              0)))))
-                          relays))
-                 (result (tramp-rpc--call
-                          vec "process.reattach"
-                          `((processes . ,(vconcat entries))
-                            ,@(when discarded
-                                `((discarded
-                                   . ,(vconcat
-                                       (mapcar (lambda (entry)
-                                                 `((pid . ,(car entry))
-                                                   (reason . ,(cdr entry))))
-                                               (reverse discarded))))))
-                            (supersedes . ,(tramp-rpc--persist-session-prefix vec)))
-                          connection))
-                 (missing (append (alist-get 'missing result) nil))
-                 (fresh (eq (alist-get 'fresh result) t))
-                 (superseded (append (alist-get 'superseded result) nil)))
-            ;; Relays may have ended while the request was pending.
-            (let ((remaining (seq-difference
-                              (gethash key tramp-rpc--persist-discarded)
-                              discarded #'eq)))
-              (if remaining
-                  (puthash key remaining tramp-rpc--persist-discarded)
-                (remhash key tramp-rpc--persist-discarded)))
-            ;; A new persistent transport replaces any earlier transport in the
-            ;; daemon, which terminates non-persistent RPC PTYs on the server.
-            ;; Tear down local RPC PTY relays still bound to an earlier
-            ;; transport so vterm/shell buffers do not appear live after takeover.
-            (let ((transport (tramp-rpc-connection-process connection))
-                  stale-ptys)
-              (maphash
-               (lambda (pty-proc pty-info)
-                 (let ((pty-transport (tramp-rpc--connection-transport
-                                       (tramp-rpc-remote-process-connection pty-info))))
-                   (when (and (eq (tramp-rpc-remote-process-kind pty-info) 'pty)
-                              (process-live-p pty-proc)
-                              (equal (tramp-rpc--connection-key
-                                      (tramp-rpc-remote-process-vec pty-info))
-                                     key)
-                              (not (eq pty-transport transport)))
-                     (push (cons pty-proc pty-info) stale-ptys))))
-               tramp-rpc--managed-processes)
-              (dolist (entry stale-ptys)
-                (tramp-rpc--release-managed-process (car entry) (cdr entry))))
-            (tramp-rpc--persist-cancel-reconnect vec)
-            (when superseded
-              (message "tramp-rpc: terminated %d superseded daemon(s) on %s and their processes"
-                       (length superseded) (tramp-file-name-host vec)))
+      (let (done)
+        (unwind-protect
+            (let* ((entries
+                    (mapcar (lambda (relay)
+                              (let ((info (gethash relay tramp-rpc--managed-processes)))
+                                `((pid . ,(tramp-rpc-remote-process-pid info))
+                                  (since . ,(or (and info
+                                                     (tramp-rpc-remote-process-last-seq info))
+                                                0)))))
+                            relays))
+                   (result (tramp-rpc--call
+                            vec "process.reattach"
+                            `((processes . ,(vconcat entries))
+                              ,@(when discarded
+                                  `((discarded
+                                     . ,(vconcat
+                                         (mapcar (lambda (entry)
+                                                   `((pid . ,(car entry))
+                                                     (reason . ,(cdr entry))))
+                                                 (reverse discarded))))))
+                              (supersedes . ,(tramp-rpc--persist-session-prefix vec)))
+                            connection))
+                   (missing (append (alist-get 'missing result) nil))
+                   (fresh (eq (alist-get 'fresh result) t))
+                   (superseded (append (alist-get 'superseded result) nil)))
+              ;; Relays may have ended while the request was pending.
+              (let ((remaining (seq-difference
+                                (gethash key tramp-rpc--persist-discarded)
+                                discarded #'eq)))
+                (if remaining
+                    (puthash key remaining tramp-rpc--persist-discarded)
+                  (remhash key tramp-rpc--persist-discarded)))
+              ;; A new persistent transport replaces any earlier transport in the
+              ;; daemon, which terminates non-persistent RPC PTYs on the server.
+              ;; Tear down local RPC PTY relays still bound to an earlier
+              ;; transport so vterm/shell buffers do not appear live after takeover.
+              (let ((transport (tramp-rpc-connection-process connection))
+                    stale-ptys)
+                (maphash
+                 (lambda (pty-proc pty-info)
+                   (let ((pty-transport (tramp-rpc--connection-transport
+                                         (tramp-rpc-remote-process-connection pty-info))))
+                     (when (and (eq (tramp-rpc-remote-process-kind pty-info) 'pty)
+                                (process-live-p pty-proc)
+                                (equal (tramp-rpc--connection-key
+                                        (tramp-rpc-remote-process-vec pty-info))
+                                       key)
+                                (not (eq pty-transport transport)))
+                       (push (cons pty-proc pty-info) stale-ptys))))
+                 tramp-rpc--managed-processes)
+                (dolist (entry stale-ptys)
+                  (tramp-rpc--release-managed-process (car entry) (cdr entry))))
+              (tramp-rpc--persist-cancel-reconnect vec)
+              (when superseded
+                (message "tramp-rpc: terminated %d superseded daemon(s) on %s and their processes"
+                         (length superseded) (tramp-file-name-host vec)))
+              (dolist (relay relays)
+                (let* ((info (gethash relay tramp-rpc--managed-processes))
+                       (pid (and info (tramp-rpc-remote-process-pid info))))
+                  (if (memql pid missing)
+                      (progn
+                        (process-put relay :tramp-rpc-suspended-writes nil)
+                        (tramp-rpc--report-missing-relay
+                         vec relay (alist-get relay binaries) fresh superseded)
+                        (tramp-rpc--queue-process-exit relay nil))
+                    (tramp-rpc--flush-suspended-writes relay))))
+              (setq done t))
+          ;; Also on a throw, such as `while-no-input' or `with-timeout'
+          ;; leaving the wait.  Relays a nested reattach moved to a newer
+          ;; connection are not this call's to suspend.
+          (unless done
             (dolist (relay relays)
-              (let* ((info (gethash relay tramp-rpc--managed-processes))
-                     (pid (and info (tramp-rpc-remote-process-pid info))))
-                (if (memql pid missing)
-                    (progn
-                      (process-put relay :tramp-rpc-suspended-writes nil)
-                      (tramp-rpc--report-missing-relay
-                       vec relay (alist-get relay binaries) fresh superseded)
-                      (tramp-rpc--queue-process-exit relay nil))
-                  (tramp-rpc--flush-suspended-writes relay)))))
-        ((error quit)
-         (dolist (relay relays)
-           (when-let* ((info (gethash relay tramp-rpc--managed-processes)))
-             (tramp-rpc--suspend-relay relay info)))
-         (when relays
-           (tramp-rpc--persist-schedule-reconnect vec))
-         (signal (car err) (cdr err)))))))
+              (when-let* ((info (gethash relay tramp-rpc--managed-processes))
+                          ((eq (tramp-rpc-remote-process-connection info)
+                               connection)))
+                (tramp-rpc--suspend-relay relay info)))
+            (when relays
+              (tramp-rpc--persist-schedule-reconnect vec))))))))
 
 (defun tramp-rpc--persist-reconcile (vec)
   "Connect to VEC and reattach its suspended relays.
@@ -2488,9 +2527,13 @@ Does nothing when an attempt is already pending."
              (delay (nth (min attempt (1- (length delays))) delays)))
         (puthash key
                  (list :vec vec :attempt attempt
-                       :timer (run-at-time delay nil
-                                           #'tramp-rpc--persist-reconnect-tick
-                                           key))
+                       :timer (tramp-rpc--run-at-time
+                               delay
+                               (lambda () (tramp-rpc--persist-reconnect-tick key))
+                               (lambda (timer)
+                                 (eq timer
+                                     (plist-get (gethash key tramp-rpc--persist-reconnects)
+                                                :timer)))))
                  tramp-rpc--persist-reconnects)))))
 
 (defun tramp-rpc--persist-reconnect-tick (key)
@@ -2532,8 +2575,8 @@ REACHABLE is non-nil when the host answered."
       ;; in `tramp-rpc--persist-reconnects' so `persist-cancel-reconnect' can
       ;; cancel it.  Avoid triggering a blocking deploy/prompt from a timer.
       (let ((timer
-             (run-at-time
-              0 nil
+             (tramp-rpc--run-at-time
+              0
               (lambda ()
                 (remhash key tramp-rpc--persist-reconnects)
                 (when (tramp-rpc--suspended-relays vec)
@@ -2543,7 +2586,10 @@ REACHABLE is non-nil when the host answered."
                     (error
                      (tramp-rpc--debug "reconnect to %s failed: %S" key err)))
                   (when (tramp-rpc--suspended-relays vec)
-                    (tramp-rpc--persist-schedule-reconnect vec (1+ attempt))))))))
+                    (tramp-rpc--persist-schedule-reconnect vec (1+ attempt)))))
+              (lambda (timer)
+                (eq timer (plist-get (gethash key tramp-rpc--persist-reconnects)
+                                     :timer))))))
         (puthash key (list :vec vec :attempt attempt :timer timer)
                  tramp-rpc--persist-reconnects)))))
 
