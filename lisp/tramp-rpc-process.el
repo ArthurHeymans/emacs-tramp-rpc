@@ -2118,15 +2118,35 @@ connection that then died are replayed on reattach instead of lost."
         (setcar entry (max seq (car entry))))
       (when exited
         (setcdr entry t)))
-    (unless tramp-rpc--persist-ack-timer
-      (setq tramp-rpc--persist-ack-timer
-            (run-at-time tramp-rpc--persist-ack-delay nil
-                         #'tramp-rpc--persist-send-acks)))))
+    (tramp-rpc--persist-schedule-acks tramp-rpc--persist-ack-delay)))
+
+(defun tramp-rpc--persist-schedule-acks (delay)
+  "Send pending acknowledgements in DELAY seconds unless already scheduled."
+  (unless tramp-rpc--persist-ack-timer
+    (setq tramp-rpc--persist-ack-timer
+          (run-at-time delay nil #'tramp-rpc--persist-send-acks))))
+
+(defun tramp-rpc--persist-requeue-acks (transport acks)
+  "Merge unconfirmed ACKS for TRANSPORT back into the pending ones.
+Without a retry, a daemon holding a full output log never learns that
+it was received and stops reading the process's output."
+  (let ((pending (or (gethash transport tramp-rpc--persist-acks)
+                     (puthash transport (make-hash-table)
+                              tramp-rpc--persist-acks))))
+    (maphash (lambda (pid entry)
+               (let ((current (or (gethash pid pending)
+                                  (puthash pid (cons 0 nil) pending))))
+                 (setcar current (max (car entry) (car current)))
+                 (when (cdr entry)
+                   (setcdr current t))))
+             acks))
+  (tramp-rpc--persist-schedule-acks tramp-rpc--persist-ack-delay))
 
 (defun tramp-rpc--persist-send-acks ()
   "Send batched acknowledgements to their transports that are still live.
 Acknowledgements for a dead transport are dropped: the next reattach
-reports the same sequences."
+reports the same sequences.  Those the daemon was too busy to accept,
+or that could not be sent, are sent again."
   (let ((pending tramp-rpc--persist-acks))
     (setq tramp-rpc--persist-ack-timer nil
           tramp-rpc--persist-acks (make-hash-table :test 'eq))
@@ -2142,11 +2162,22 @@ reports the same sequences."
                             entries))
                     acks)
            (condition-case err
-               (tramp-rpc--call-async (tramp-rpc-connection-vec conn)
-                                      "process.ack"
-                                      `((processes . ,(vconcat entries)))
-                                      #'ignore conn)
-             (error (tramp-rpc--debug "process.ack failed: %S" err))))))
+               (tramp-rpc--call-async
+                (tramp-rpc-connection-vec conn)
+                "process.ack"
+                `((processes . ,(vconcat entries)))
+                (lambda (response)
+                  (cond
+                   ((eql (tramp-rpc-protocol-error-code response)
+                         tramp-rpc-protocol-error-server-busy)
+                    (tramp-rpc--persist-requeue-acks transport acks))
+                   ((plist-get response :error)
+                    (tramp-rpc--debug "process.ack failed: %S"
+                                      (plist-get response :error)))))
+                conn)
+             (error
+              (tramp-rpc--debug "process.ack failed: %S" err)
+              (tramp-rpc--persist-requeue-acks transport acks))))))
      pending)))
 
 (defun tramp-rpc--suspended-relays (vec)

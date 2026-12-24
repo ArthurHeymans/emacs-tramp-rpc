@@ -17,7 +17,8 @@ mod tests;
 
 pub(crate) use persist::PERSIST_PROCESSES;
 pub use persist::{
-    ack, has_live_processes, has_state, idle_state_changed, reattach, run_sender, wake_sender,
+    ack, activate_reattached, has_live_processes, has_state, idle_state_changed, reattach,
+    run_sender,
 };
 #[cfg(test)]
 pub(crate) use pipe::start;

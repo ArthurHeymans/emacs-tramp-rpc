@@ -80,6 +80,13 @@ struct LogState {
     /// an in-flight `mark_sent` from before the reattach cannot corrupt byte
     /// accounting or skip reset chunks.
     attach_epoch: u64,
+    /// Highest sequence the client acknowledged before its delivery was
+    /// marked sent: the client can read a chunk before the sender records
+    /// the write.  Applied once `mark_sent` catches up.
+    early_ack: u64,
+    /// Set by `attach` until the reattach response is written, so replayed
+    /// output cannot overtake the response.
+    staged: bool,
 }
 
 pub(super) struct OutputLog {
@@ -106,6 +113,8 @@ impl OutputLog {
                 exit_sent: false,
                 attached_generation: generation,
                 attach_epoch: 0,
+                early_ack: 0,
+                staged: false,
             }),
             space: Notify::new(),
         }
@@ -156,7 +165,7 @@ impl OutputLog {
     /// ignores deliveries whose state was reset by a concurrent `attach`.
     fn next_delivery(&self, generation: u64) -> Option<(u64, Delivery)> {
         let state = self.state();
-        if state.attached_generation != generation {
+        if state.attached_generation != generation || state.staged {
             return None;
         }
         let epoch = state.attach_epoch;
@@ -190,6 +199,11 @@ impl OutputLog {
                 state.sent_seq = *seq;
                 state.unsent_bytes -= len;
                 state.retained_bytes += len;
+                let through = state.early_ack.min(state.sent_seq);
+                if release_through(&mut state, through) {
+                    drop(state);
+                    self.space.notify_one();
+                }
             }
             Delivery::Exit(_) => state.exit_sent = true,
         }
@@ -199,11 +213,11 @@ impl OutputLog {
     /// true when EXIT confirms the exit status too, so the log is done.
     fn ack(&self, seq: u64, exit: bool) -> bool {
         let mut state = self.state();
-        let seq = seq.min(state.sent_seq);
-        while state.chunks.front().is_some_and(|chunk| chunk.seq <= seq) {
-            let front = state.chunks.pop_front().expect("front chunk");
-            state.retained_bytes -= front.len();
+        if seq > state.sent_seq {
+            state.early_ack = state.early_ack.max(seq);
         }
+        let through = seq.min(state.sent_seq);
+        release_through(&mut state, through);
         // Only require `finished.is_some()` when `exit` is acknowledged: if a
         // reattach reset `exit_sent` just before an already-in-flight exit ack
         // arrived, the client has already observed the exit.
@@ -217,10 +231,7 @@ impl OutputLog {
     fn attach(&self, generation: u64, since: u64) {
         let mut state = self.state();
         let since = since.min(state.sent_seq);
-        while state.chunks.front().is_some_and(|chunk| chunk.seq <= since) {
-            let front = state.chunks.pop_front().expect("front chunk");
-            state.retained_bytes -= front.len();
-        }
+        release_through(&mut state, since);
         // Every remaining chunk is pending again.
         state.unsent_bytes += state.retained_bytes;
         state.retained_bytes = 0;
@@ -228,9 +239,30 @@ impl OutputLog {
         state.exit_sent = false;
         state.attached_generation = generation;
         state.attach_epoch = state.attach_epoch.wrapping_add(1);
+        state.early_ack = 0;
+        state.staged = true;
         drop(state);
         self.space.notify_one();
     }
+
+    /// Start delivering a log staged by `attach` to GENERATION.
+    fn activate(&self, generation: u64) {
+        let mut state = self.state();
+        if state.attached_generation == generation {
+            state.staged = false;
+        }
+    }
+}
+
+/// Drop chunks up to SEQ, which the client has.  Returns true if any were.
+fn release_through(state: &mut LogState, seq: u64) -> bool {
+    let mut released = false;
+    while state.chunks.front().is_some_and(|chunk| chunk.seq <= seq) {
+        let front = state.chunks.pop_front().expect("front chunk");
+        state.retained_bytes -= front.len();
+        released = true;
+    }
+    released
 }
 
 static LOGS: OnceLock<StdMutex<HashMap<u32, Arc<OutputLog>>>> = OnceLock::new();
@@ -282,6 +314,15 @@ static SENDER_WAKE: Notify = Notify::const_new();
 /// Ask the sender task to deliver pending output and exits.
 pub fn wake_sender() {
     SENDER_WAKE.notify_one();
+}
+
+/// Deliver the logs a `process.reattach` attached to GENERATION, once its
+/// response is written.
+pub fn activate_reattached(generation: u64) {
+    for log in logs().values() {
+        log.activate(generation);
+    }
+    wake_sender();
 }
 
 /// Deliver output logs to the attached client, for the daemon's lifetime.
@@ -397,8 +438,9 @@ pub async fn ack(params: Value) -> HandlerResult {
 /// `missing` lists PIDs the server does not know.  `fresh` is true on the
 /// first reattach this daemon serves: it started after the client's
 /// processes, so it never knew them, rather than having forgotten an exit.
-/// Pending output is delivered after the response is written.
-pub async fn reattach(params: Value) -> HandlerResult {
+/// Pending output is delivered after the response is written: call
+/// [`activate_reattached`] with the returned generation then.
+pub async fn reattach(params: Value) -> Result<(Value, u64), RpcError> {
     #[derive(Deserialize)]
     struct Entry {
         pid: u32,
@@ -492,11 +534,14 @@ pub async fn reattach(params: Value) -> HandlerResult {
         tokio::spawn(discard_pipe_process(pid, reasons.remove(&pid)));
     }
 
-    Ok(msgpack_map! {
-        "missing" => Value::Array(missing),
-        "fresh" => Value::Boolean(fresh),
-        "superseded" => Value::Array(superseded.into_iter().map(Value::from).collect())
-    })
+    Ok((
+        msgpack_map! {
+            "missing" => Value::Array(missing),
+            "fresh" => Value::Boolean(fresh),
+            "superseded" => Value::Array(superseded.into_iter().map(Value::from).collect())
+        },
+        generation,
+    ))
 }
 
 /// True while any managed pipe process is running.
@@ -543,6 +588,7 @@ mod tests {
             log.mark_sent(1, epoch, &delivery);
         }
         log.attach(2, 1);
+        log.activate(2);
         assert_eq!(chunk_seqs(&log), vec![2, 3]);
         assert_eq!(log.state().unsent_bytes, 2);
         let mut seqs = Vec::new();
@@ -563,6 +609,7 @@ mod tests {
         let log = OutputLog::new(1);
         log.push(b"x".to_vec(), Vec::new());
         log.attach(2, 99);
+        log.activate(2);
         let (_, delivery) = log.next_delivery(2).expect("unsent chunk survives");
         assert!(matches!(delivery, Delivery::Output(1, ..)));
     }
@@ -580,10 +627,44 @@ mod tests {
         assert!(!log.ack(2, false));
         assert_eq!(chunk_seqs(&log), vec![3]);
         log.attach(2, 2);
+        log.activate(2);
         assert!(matches!(
             log.next_delivery(2),
             Some((_, Delivery::Output(3, ..)))
         ));
+    }
+
+    #[test]
+    fn ack_before_mark_sent_releases_the_chunk_once_sent() {
+        let log = OutputLog::new(1);
+        log.push(b"a".to_vec(), Vec::new());
+        let (epoch, delivery) = log.next_delivery(1).expect("delivery");
+        // The client read the chunk before the sender recorded the write.
+        log.ack(1, false);
+        assert_eq!(chunk_seqs(&log), vec![1]);
+        log.mark_sent(1, epoch, &delivery);
+        assert!(chunk_seqs(&log).is_empty());
+        assert_eq!(log.state().retained_bytes, 0);
+        // Output not yet written stays until it is sent and acknowledged.
+        log.push(b"b".to_vec(), Vec::new());
+        log.ack(5, false);
+        let (epoch, delivery) = log.next_delivery(1).expect("delivery");
+        log.mark_sent(1, epoch, &delivery);
+        assert!(chunk_seqs(&log).is_empty());
+        log.push(b"c".to_vec(), Vec::new());
+        assert_eq!(chunk_seqs(&log), vec![3]);
+    }
+
+    #[test]
+    fn reattached_log_waits_for_activation() {
+        let log = OutputLog::new(1);
+        log.push(b"a".to_vec(), Vec::new());
+        log.attach(2, 0);
+        assert!(log.next_delivery(2).is_none());
+        log.activate(1);
+        assert!(log.next_delivery(2).is_none());
+        log.activate(2);
+        assert!(log.next_delivery(2).is_some());
     }
 
     #[test]
@@ -624,6 +705,7 @@ mod tests {
         log.push(b"x".to_vec(), Vec::new());
         let (epoch, delivery) = log.next_delivery(1).expect("chunk");
         log.attach(2, 0);
+        log.activate(2);
         log.mark_sent(1, epoch, &delivery);
         assert_eq!(log.state().sent_seq, 0);
         assert!(log.next_delivery(2).is_some());
@@ -639,6 +721,7 @@ mod tests {
         // Second chunk is in flight when a same-generation reattach resets since=0.
         let (e2, d2) = log.next_delivery(1).expect("second");
         log.attach(1, 0);
+        log.activate(1);
         // In-flight mark_sent from before attach must be ignored.
         log.mark_sent(1, e2, &d2);
         assert_eq!(log.state().sent_seq, 0);
@@ -660,6 +743,7 @@ mod tests {
         let (e1, exit) = log.next_delivery(1).expect("exit");
         log.mark_sent(1, e1, &exit);
         log.attach(1, 0);
+        log.activate(1);
         assert!(log.ack(0, true));
     }
 }

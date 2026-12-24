@@ -292,7 +292,7 @@ impl Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostSendAction {
     StartOutputPush(u32),
-    WakePersistSender,
+    ActivateReattached(u64),
     RequestDaemonShutdown,
 }
 

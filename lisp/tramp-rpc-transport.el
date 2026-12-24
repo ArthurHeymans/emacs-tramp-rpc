@@ -1778,21 +1778,22 @@ when CALLBACK has already been called."
                                    (finish nil))))
         process))))
 
-(defun tramp-rpc--start-pinned-server-process (vec sudo-password)
+(defun tramp-rpc--start-pinned-server-process (vec start)
   "Reconnect VEC through the server binary its live processes run under.
 After an upgrade the expected binary differs from the one whose daemon
 still runs VEC's processes, and a daemon of the new binary would not know
 them.  Return the connection, or nil when there is no such binary or it
 is gone or incompatible; the caller then starts the expected binary, and
-that daemon terminates the superseded one on reattach.  SUDO-PASSWORD is
-passed to `tramp-rpc--start-server-process'."
+that daemon terminates the superseded one on reattach.  START is called
+with the binary path to start the server, asking for a sudo password
+when one is needed."
   (when-let* ((pinned (and tramp-rpc-persist-processes
                            (tramp-rpc--persist-pinned-binary vec)))
               ((not (equal pinned (tramp-rpc-deploy-expected-binary-localname)))))
     (condition-case err
         (progn
           (tramp-rpc--cleanup-bootstrap-connection vec)
-          (tramp-rpc--start-server-process vec pinned sudo-password))
+          (funcall start pinned))
       ((tramp-rpc-server-unavailable tramp-rpc-incompatible-server)
        (tramp-rpc--debug "pinned server %s on %s unusable: %S"
                          pinned (tramp-file-name-host vec) err)
@@ -1889,7 +1890,7 @@ passed to `tramp-rpc--start-server-process'."
         ;; version bump), SSH exits immediately, we catch the error, deploy
         ;; via scpx, and retry.
         (condition-case nil
-            (or (tramp-rpc--start-pinned-server-process vec sudo-password)
+            (or (tramp-rpc--start-pinned-server-process vec #'start-with-sudo)
                 (progn
                   ;; Remove bootstrap state left by an earlier deployment before the
                   ;; startup probe begins exchanging MessagePack frames.

@@ -64,9 +64,9 @@ pub async fn dispatch(request: Request) -> DispatchOutcome {
             Err(error) => DispatchOutcome::new(Response::error(Some(id), error)),
         },
         Method::ProcessReattach => match process::reattach(params).await {
-            Ok(value) => DispatchOutcome::with_post_send(
+            Ok((value, generation)) => DispatchOutcome::with_post_send(
                 Response::success(id, value),
-                PostSendAction::WakePersistSender,
+                PostSendAction::ActivateReattached(generation),
             ),
             Err(error) => DispatchOutcome::new(Response::error(Some(id), error)),
         },
@@ -92,7 +92,9 @@ pub async fn dispatch(request: Request) -> DispatchOutcome {
 pub async fn run_post_send(action: PostSendAction) {
     match action {
         PostSendAction::StartOutputPush(pid) => process::start_output_push(pid).await,
-        PostSendAction::WakePersistSender => process::wake_sender(),
+        PostSendAction::ActivateReattached(generation) => {
+            process::activate_reattached(generation);
+        }
         PostSendAction::RequestDaemonShutdown => crate::daemon::request_shutdown(),
     }
 }
