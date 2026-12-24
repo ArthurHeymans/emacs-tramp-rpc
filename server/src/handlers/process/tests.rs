@@ -807,6 +807,31 @@ async fn replayed_write_cancelled_on_a_full_pipe_is_written_once() {
 }
 
 #[tokio::test]
+async fn replayed_close_stdin_and_earlier_writes_are_no_ops() {
+    let _test_lock = test_process_map_lock().await;
+    let pid = start_pipe_process("wc -c").await;
+    write(sequenced_write_params(pid, b"abc", 1))
+        .await
+        .expect("write");
+    let close = |seq: u64| {
+        close_stdin(Value::Map(vec![
+            (Value::String("pid".into()), Value::Integer(pid.into())),
+            (Value::String("seq".into()), Value::Integer(seq.into())),
+        ]))
+    };
+    close(2).await.expect("close stdin");
+    // A reconnect replays the last write and the EOF.
+    write(sequenced_write_params(pid, b"abc", 1))
+        .await
+        .expect("replayed write is acknowledged");
+    close(2).await.expect("replayed close is acknowledged");
+
+    let (stdout, _stderr, exit_code) = collect_pipe_output(pid, 4096).await;
+    assert_eq!(exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "3");
+}
+
+#[tokio::test]
 async fn write_closed_stdin_is_process_error() {
     let _test_lock = test_process_map_lock().await;
     let pid = start_pipe_process("sleep 1").await;

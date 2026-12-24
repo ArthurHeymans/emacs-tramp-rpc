@@ -143,9 +143,10 @@ round trips."
                (:copier nil))
   "Ordered asynchronous stdin write queue for one remote process."
   vec pid connection connection-process owner-process
-  ;; O(1) FIFO queue: (HEAD . TAIL) cons cell, or nil when empty.
+  ;; O(1) FIFO queue: (HEAD . TAIL) cons cell, or nil when empty.  An item
+  ;; with `:eof' closes stdin.
   pending
-  current current-seq writing failure)
+  current current-seq current-eof writing failure)
 
 (defun tramp-rpc--fifo-push (fifo item)
   "Append ITEM to FIFO (a (HEAD . TAIL) cons or nil) in O(1) and return it."
@@ -497,12 +498,13 @@ Returns the remote process PID."
       (process-put owner-process :tramp-rpc-write-seq seq)
       seq)))
 
-(defun tramp-rpc--write-remote-process (vec pid data &optional owner-process seq)
+(defun tramp-rpc--write-remote-process (vec pid data &optional owner-process seq eof)
   "Write DATA to stdin of remote process PID on VEC.
 The queue remains bound to OWNER-PROCESS's original connection generation.
 Like for a local process, writing after OWNER-PROCESS has died is an error;
 its queue is gone and must not be created again.  Optional SEQ reuses a
-previously assigned sequence number when replaying after reconnect."
+previously assigned sequence number when replaying after reconnect.
+With EOF non-nil, close stdin instead, after the writes queued before."
   (when (and (processp owner-process) (not (process-live-p owner-process)))
     (error "Process %s not running" (process-name owner-process)))
   (if (and (null seq) (processp owner-process)
@@ -511,7 +513,7 @@ previously assigned sequence number when replaying after reconnect."
       ;; sequence number that arrives after a higher one, so go last.
       (tramp-rpc--save-unsent-writes
        owner-process
-       (list (list :vec vec :pid pid :data data
+       (list (list :vec vec :pid pid :data data :eof eof
                    :seq (tramp-rpc--next-write-seq owner-process))))
     (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
                        vec pid owner-process))
@@ -537,8 +539,8 @@ previously assigned sequence number when replaying after reconnect."
        (t
         (setf (tramp-rpc-write-queue-pending state)
               (tramp-rpc--fifo-push (tramp-rpc-write-queue-pending state)
-                                    (list :vec vec :pid pid
-                                          :data data :seq write-seq)))
+                                    (list :vec vec :pid pid :data data
+                                          :seq write-seq :eof eof)))
         (unless (tramp-rpc-write-queue-writing state)
           (tramp-rpc--process-write-queue queue-key)))))))
 
@@ -558,18 +560,21 @@ previously assigned sequence number when replaying after reconnect."
                (vec (plist-get item :vec))
                (pid (plist-get item :pid))
                (data (plist-get item :data))
-               (seq (plist-get item :seq)))
+               (seq (plist-get item :seq))
+               (eof (plist-get item :eof)))
           (setf (tramp-rpc-write-queue-pending queue)
                 (when next (cons next (cdr pending)))
                 (tramp-rpc-write-queue-current queue) data
                 (tramp-rpc-write-queue-current-seq queue) seq
+                (tramp-rpc-write-queue-current-eof queue) eof
                 (tramp-rpc-write-queue-writing queue) t)
           (condition-case err
               (tramp-rpc--call-async
-               vec "process.write"
+               vec (if eof "process.close_stdin" "process.write")
                `((pid . ,pid)
-                 (data . ,(msgpack-bin-make
-                           (tramp-rpc--process-write-data-bytes data)))
+                 ,@(unless eof
+                     `((data . ,(msgpack-bin-make
+                                 (tramp-rpc--process-write-data-bytes data)))))
                  ,@(when seq `((seq . ,seq))))
                (lambda (response)
                  ;; Cleanup may have removed the queue while this response was
@@ -591,7 +596,8 @@ previously assigned sequence number when replaying after reconnect."
                            (tramp-rpc--fifo-push-front
                             (tramp-rpc-write-queue-pending q) item)
                            (tramp-rpc-write-queue-current q) nil
-                           (tramp-rpc-write-queue-current-seq q) nil)
+                           (tramp-rpc-write-queue-current-seq q) nil
+                           (tramp-rpc-write-queue-current-eof q) nil)
                      (tramp-rpc--run-at-time
                       tramp-rpc--server-busy-retry-delay
                       (lambda ()
@@ -599,12 +605,20 @@ previously assigned sequence number when replaying after reconnect."
                                            tramp-rpc--process-write-queues)
                                   queue)
                           (tramp-rpc--process-write-queue queue-key)))))
-                    ((plist-get response :error)
+                    ((and (plist-get response :error)
+                          ;; Closing stdin of a process the server already
+                          ;; reaped has the effect asked for.
+                          (not (and eof
+                                    (equal (alist-get
+                                            'process_error
+                                            (tramp-rpc-protocol-error-data response))
+                                           "not_found"))))
                      (tramp-rpc--process-write-queue-fail
                       q :rpc-error (plist-get response :error)))
                     (t
                      (setf (tramp-rpc-write-queue-current q) nil
                            (tramp-rpc-write-queue-current-seq q) nil
+                           (tramp-rpc-write-queue-current-eof q) nil
                            (tramp-rpc-write-queue-writing q) nil)
                      (tramp-rpc--process-write-queue queue-key)))))
                (tramp-rpc-write-queue-connection queue))
@@ -615,7 +629,8 @@ previously assigned sequence number when replaying after reconnect."
                ;; The caller is told this write failed, so a later
                ;; reattach must not replay it as well.
                (setf (tramp-rpc-write-queue-current q) nil
-                     (tramp-rpc-write-queue-current-seq q) nil))
+                     (tramp-rpc-write-queue-current-seq q) nil
+                     (tramp-rpc-write-queue-current-eof q) nil))
              (signal (car err) (cdr err))))))))))
 
 (defun tramp-rpc--drain-write-queue (vec pid &optional owner-process)
@@ -623,6 +638,7 @@ previously assigned sequence number when replaying after reconnect."
 OWNER-PROCESS owns the request."
   (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
                      vec pid owner-process))
+         (started (gethash queue-key tramp-rpc--process-write-queues))
          (deadline (+ (float-time) tramp-rpc-write-queue-drain-timeout)))
     (while (let ((queue (gethash queue-key tramp-rpc--process-write-queues)))
              (and queue (not (tramp-rpc-write-queue-failure queue))
@@ -632,6 +648,15 @@ OWNER-PROCESS owns the request."
                       (tramp-rpc-write-queue-pending queue))
                   (< (float-time) deadline)))
       (accept-process-output nil 0.01))
+    ;; Cleanup removed or replaced the queue while waiting: its writes were
+    ;; neither confirmed nor are they still queued here.
+    (when (and started
+               (not (eq started (gethash queue-key tramp-rpc--process-write-queues))))
+      (tramp-rpc--signal-process-write-failure
+       (list :failure
+             (list :reason :connection-replaced
+                   :pending-bytes
+                   (tramp-rpc--process-write-queue-pending-bytes started)))))
     (when-let* ((queue (gethash queue-key tramp-rpc--process-write-queues)))
       (cond
        ((not (tramp-rpc--process-write-queue-current-p queue))
@@ -640,7 +665,12 @@ OWNER-PROCESS owns the request."
         (tramp-rpc--process-write-queue-fail queue :connection-unavailable))
        ((or (tramp-rpc-write-queue-writing queue)
             (tramp-rpc-write-queue-pending queue))
-        (tramp-rpc--process-write-queue-fail queue :timeout)))
+        ;; A slow reader is no failure: the queue keeps draining.
+        (tramp-rpc--signal-process-write-failure
+         (list :failure
+               (list :reason :timeout
+                     :pending-bytes
+                     (tramp-rpc--process-write-queue-pending-bytes queue))))))
       (tramp-rpc--signal-process-write-failure queue))))
 
 (defun tramp-rpc--process-error-kind (err)
@@ -650,31 +680,22 @@ OWNER-PROCESS owns the request."
       (and (listp data) (alist-get 'process_error data)))))
 
 (defun tramp-rpc--close-remote-stdin (vec pid &optional owner-process)
-  "Close stdin on OWNER-PROCESS's original RPC connection generation.
-VEC is the TRAMP connection vector.
-PID is the remote process ID."
-  (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
-                     vec pid owner-process))
-         (queue (gethash queue-key tramp-rpc--process-write-queues))
-         (connection (or (and queue (tramp-rpc-write-queue-connection queue))
-                         (tramp-rpc--owner-connection owner-process)
-                         (tramp-rpc--ensure-connection vec))))
-    ;; The drain reports a replaced connection itself.  Do not store QUEUE
-    ;; again: cleanup may have removed it while the drain waited.
-    (tramp-rpc--drain-write-queue vec pid owner-process)
-    (unless (eq (tramp-rpc-connection-process connection)
-                (tramp-rpc--connection-transport (tramp-rpc--get-connection vec)))
-      (tramp-rpc--signal-process-write-failure
-       (list :failure (list :reason :connection-replaced
-                            :pending-bytes 0))))
+  "Close stdin of remote process PID on VEC after the writes before it.
+OWNER-PROCESS owns the request.  EOF is an item of the same ordered queue
+as the writes, so it is saved and replayed with them.  While saved writes
+still wait for a replay it joins them and returns at once: the replay may
+be lower on the stack, so waiting for it could never end."
+  (tramp-rpc--write-remote-process vec pid nil owner-process nil t)
+  (unless (and (processp owner-process)
+               (process-get owner-process :tramp-rpc-suspended-writes))
     (condition-case err
-        (tramp-rpc--call vec "process.close_stdin" `((pid . ,pid)) connection)
-      (error
-       ;; Closing stdin is idempotent: the remote process may be reaped after
-       ;; the successful queue drain but before this RPC reaches the server.
-       ;; Match the server's structured subtype so diagnostic wording can change
-       ;; without turning that benign race into a client-visible failure.
-       (unless (equal (tramp-rpc--process-error-kind err) "not_found")
+        (tramp-rpc--drain-write-queue vec pid owner-process)
+      (tramp-rpc-process-write-error
+       ;; The transport of a persistent relay died while waiting: the EOF
+       ;; was saved with the writes and is sent after them on reattach.
+       (unless (and (processp owner-process)
+                    (process-get owner-process :tramp-rpc-suspended)
+                    (process-get owner-process :tramp-rpc-suspended-writes))
          (signal (car err) (cdr err)))))))
 
 (defconst tramp-rpc--signal-reason-callers 10
@@ -2056,11 +2077,13 @@ already arrived when it is replayed."
   (when-let* ((queue (gethash queue-key tramp-rpc--process-write-queues)))
     (tramp-rpc--save-unsent-writes
      local-process
-     (append (when-let* ((cur (tramp-rpc-write-queue-current queue)))
+     (append (when (or (tramp-rpc-write-queue-current queue)
+                       (tramp-rpc-write-queue-current-eof queue))
                (list (list :vec (tramp-rpc-write-queue-vec queue)
                            :pid (tramp-rpc-write-queue-pid queue)
-                           :data cur
-                           :seq (tramp-rpc-write-queue-current-seq queue))))
+                           :data (tramp-rpc-write-queue-current queue)
+                           :seq (tramp-rpc-write-queue-current-seq queue)
+                           :eof (tramp-rpc-write-queue-current-eof queue))))
              (tramp-rpc--fifo-items (tramp-rpc-write-queue-pending queue))))
     (remhash queue-key tramp-rpc--process-write-queues)))
 
@@ -2123,7 +2146,8 @@ after reattach rather than silently dropped."
        (plist-get item :pid)
        (plist-get item :data)
        local-process
-       (plist-get item :seq))
+       (plist-get item :seq)
+       (plist-get item :eof))
       (if (or (process-get local-process :tramp-rpc-suspended)
               (not (eq connection (tramp-rpc--owner-connection local-process))))
           (setq stop t)

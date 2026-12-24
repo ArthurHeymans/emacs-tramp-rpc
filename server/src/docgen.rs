@@ -241,8 +241,8 @@ fn method_doc(method: &Method) -> Option<MethodDoc> {
         Method::ProcessCloseStdin => MethodDoc {
             wire_name: "process.close_stdin",
             category: "Process",
-            params: &["pid"],
-            description: "Close a managed process's stdin (send EOF).",
+            params: &["pid", "seq?"],
+            description: "Close a managed process's stdin (send EOF), ordered with sequenced writes.",
         },
         Method::ProcessKill => MethodDoc {
             wire_name: "process.kill",

@@ -944,14 +944,20 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
     struct Params {
         pid: u32,
+        /// Optional write sequence of this EOF, ordered with `process.write`:
+        /// a replay after reconnect is a no-op, and so are replayed writes
+        /// with a lower sequence.
+        #[serde(default)]
+        seq: Option<u64>,
     }
 
     let params: Params = parse_params(params)?;
     crate::daemon::daemon_log!("process.close_stdin: pid={}", params.pid);
+    let seq = params.seq.filter(|&seq| seq > 0);
 
-    let stdin = {
+    let (stdin, write_progress) = {
         let processes = registry().lock();
-        processes
+        let pipe = processes
             .get(&params.pid)
             .and_then(ManagedProcess::as_pipe)
             .ok_or_else(|| {
@@ -959,15 +965,21 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
                     format!("Process not found: {}", params.pid),
                     "not_found",
                 )
-            })?
-            .stdin
-            .clone()
+            })?;
+        (pipe.stdin.clone(), pipe.write_progress.clone())
     };
 
     // Flush any buffered data before closing stdin, then drop to close the pipe.
     let mut stdin_guard = stdin.lock().await;
     if let Some(mut stdin) = stdin_guard.take() {
         let _ = stdin.flush().await;
+    }
+    if let Some(seq) = seq {
+        let mut progress = write_progress.lock().expect("write_progress lock");
+        if seq > progress.last_seq {
+            progress.last_seq = seq;
+            progress.partial = None;
+        }
     }
 
     Ok(Value::Boolean(true))

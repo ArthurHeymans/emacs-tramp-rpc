@@ -57,7 +57,7 @@ over SSH stdin/stdout.  Optional parameters are marked with =?=.  Task classes:
 | ~process.run~ | General | ~cmd~, ~args?~, ~cwd?~, ~env?~, ~stdin?~, ~clear_env?~, ~merge_stderr?~ | Run a command synchronously and return exit status, stdout, and stderr. |
 | ~process.start~ | General | ~cmd~, ~args?~, ~cwd?~, ~env?~, ~clear_env?~ | Start a managed async pipe process; output is pushed via ~process.output~. |
 | ~process.write~ | ProcessWrite | ~pid~, ~data~, ~seq?~ | Write bytes to a managed process's stdin. |
-| ~process.close_stdin~ | Control | ~pid~ | Close a managed process's stdin (send EOF). |
+| ~process.close_stdin~ | Control | ~pid~, ~seq?~ | Close a managed process's stdin (send EOF), ordered with sequenced writes. |
 | ~process.kill~ | Control | ~pid~, ~signal?~, ~reason?~ | Signal a managed process and reap its direct child. |
 | ~process.signal~ | Control | ~pid~, ~signal~ | Signal a positive OS PID permitted by the server's credentials. |
 | ~process.reattach~ | Control | ~processes?~, ~discarded?~, ~supersedes?~ | Resume output of processes from an earlier connection and terminate superseded daemons (daemon only). |
