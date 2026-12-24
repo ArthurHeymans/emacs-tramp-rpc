@@ -1998,6 +1998,39 @@ disconnect."
          (memq (tramp-rpc-connection-cleanup-reason conn)
                '(:transport-death :timeout :protocol-error)))))
 
+(defun tramp-rpc--save-unsent-writes (local-process items)
+  "Keep stdin write ITEMS on LOCAL-PROCESS for replay after reattach.
+Writes are kept in sequence order, each sequence number once: a write can
+be both saved and admitted to a queue when a replay fails part way."
+  (let (merged)
+    (dolist (item (append (process-get local-process
+                                       :tramp-rpc-suspended-writes)
+                          items))
+      (unless (and (plist-get item :seq)
+                   (cl-find (plist-get item :seq) merged
+                            :key (lambda (other) (plist-get other :seq))))
+        (push item merged)))
+    (process-put local-process :tramp-rpc-suspended-writes
+                 (sort (nreverse merged)
+                       (lambda (a b)
+                         (< (or (plist-get a :seq) 0)
+                            (or (plist-get b :seq) 0)))))))
+
+(defun tramp-rpc--save-queued-writes (local-process queue-key)
+  "Move the in-flight and queued writes of QUEUE-KEY to LOCAL-PROCESS.
+They keep their sequence numbers, so the daemon skips a write that
+already arrived when it is replayed."
+  (when-let* ((queue (gethash queue-key tramp-rpc--process-write-queues)))
+    (tramp-rpc--save-unsent-writes
+     local-process
+     (append (when-let* ((cur (tramp-rpc-write-queue-current queue)))
+               (list (list :vec (tramp-rpc-write-queue-vec queue)
+                           :pid (tramp-rpc-write-queue-pid queue)
+                           :data cur
+                           :seq (tramp-rpc-write-queue-current-seq queue))))
+             (tramp-rpc--fifo-items (tramp-rpc-write-queue-pending queue))))
+    (remhash queue-key tramp-rpc--process-write-queues)))
+
 (defun tramp-rpc--suspend-relay (local-process info)
   "Detach pipe relay LOCAL-PROCESS with tracking INFO from its dead transport.
 Any pending stdin writes are preserved on the relay so they are re-sent
@@ -2008,24 +2041,11 @@ after reattach rather than silently dropped."
          (vec (tramp-rpc-remote-process-vec info)))
     (when-let* ((binary (and transport (process-get transport :tramp-rpc-binary-path))))
       (process-put local-process :tramp-rpc-binary-path binary))
-    ;; Preserve any queued or in-flight stdin writes (with their seq numbers so
-    ;; the daemon deduplicates an in-flight write that already arrived).
-    (when-let* ((pid pid)
-                (vec vec)
-                (qkey (or (tramp-rpc-remote-process-write-queue-key info)
-                          (tramp-rpc--process-write-queue-key vec pid transport)))
-                (queue (gethash qkey tramp-rpc--process-write-queues)))
-      (let ((unsent (append (when-let* ((cur (tramp-rpc-write-queue-current queue)))
-                              (list (list :vec vec :pid pid :data cur
-                                          :seq (tramp-rpc-write-queue-current-seq queue))))
-                            (copy-sequence
-                             (tramp-rpc--fifo-items
-                              (tramp-rpc-write-queue-pending queue))))))
-        (when unsent
-          (process-put local-process :tramp-rpc-suspended-writes
-                       (append (process-get local-process :tramp-rpc-suspended-writes)
-                               unsent))))
-      (remhash qkey tramp-rpc--process-write-queues))
+    (when (and pid vec)
+      (tramp-rpc--save-queued-writes
+       local-process
+       (or (tramp-rpc-remote-process-write-queue-key info)
+           (tramp-rpc--process-write-queue-key vec pid transport))))
     (when-let* ((key (tramp-rpc--pid-index-key info)))
       (when (eq (gethash key tramp-rpc--pid-index) local-process)
         (remhash key tramp-rpc--pid-index)))
@@ -2045,6 +2065,9 @@ after reattach rather than silently dropped."
       (when-let* ((old-key (tramp-rpc--pid-index-key info)))
         (when (eq (gethash old-key tramp-rpc--pid-index) local-process)
           (remhash old-key tramp-rpc--pid-index)))
+      ;; A relay taken over from a live transport was never suspended.
+      (when-let* ((queue-key (tramp-rpc-remote-process-write-queue-key info)))
+        (tramp-rpc--save-queued-writes local-process queue-key))
       (setf (tramp-rpc-remote-process-connection info) connection
             (tramp-rpc-remote-process-write-queue-key info) nil)
       (when-let* ((new-key (tramp-rpc--pid-index-key info)))
@@ -2052,16 +2075,19 @@ after reattach rather than silently dropped."
 
 (defun tramp-rpc--flush-suspended-writes (local-process)
   "Replay stdin writes saved when LOCAL-PROCESS was suspended."
-  (when-let* ((saved (process-get local-process :tramp-rpc-suspended-writes)))
-    (process-put local-process :tramp-rpc-suspended-writes nil)
-    (when (process-live-p local-process)
-      (dolist (item saved)
+  ;; Drop each write only once it is queued, so a failed replay saves the
+  ;; rest again on suspension.
+  (let ((saved (process-get local-process :tramp-rpc-suspended-writes)))
+    (while (and saved (process-live-p local-process))
+      (let ((item (car saved)))
         (tramp-rpc--write-remote-process
          (plist-get item :vec)
          (plist-get item :pid)
          (plist-get item :data)
          local-process
-         (plist-get item :seq))))))
+         (plist-get item :seq))
+        (setq saved (cdr saved))
+        (process-put local-process :tramp-rpc-suspended-writes saved)))))
 
 (defconst tramp-rpc--persist-ack-delay 0.5
   "Seconds to batch output acknowledgements before sending them.")

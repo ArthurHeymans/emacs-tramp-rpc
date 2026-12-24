@@ -65,12 +65,12 @@ treated like `tramp-own-remote-path'."
   :group 'tramp-rpc)
 (make-obsolete-variable 'tramp-rpc-remote-path 'tramp-remote-path "0.2.0")
 
-(defcustom tramp-rpc-own-remote-path-from-server t
+(defcustom tramp-rpc-own-remote-path-from-server nil
   "Whether `tramp-own-remote-path' uses the RPC server's inherited PATH.
 When non-nil, `tramp-own-remote-path' expands to the PATH the server
 process received from the remote shell over SSH, which comes for free
 with the connection.  When nil, or when the server does not report its
-PATH, run the remote login shell to read PATH instead.  Set this to nil
+PATH, run the remote login shell to read PATH instead.  Leave this nil
 if PATH entries are only added by login-shell files such as
 ~/.bash_profile, which a non-login SSH session does not read.
 Shell commands run via `shell-file-name' always append the login-shell

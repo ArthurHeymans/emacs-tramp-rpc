@@ -31,8 +31,8 @@ use super::persist;
 use super::push::send_exit_notification;
 use super::{
     Delivery, MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard,
-    SignalCode, Termination, configure_process_group, is_benign_stdin_error, registry,
-    require_process_group_signal, signal_process, signal_process_group,
+    SignalCode, Termination, WriteProgress, configure_process_group, is_benign_stdin_error,
+    registry, require_process_group_signal, signal_process, signal_process_group,
     wait_for_process_group_exit,
 };
 #[cfg(target_vendor = "apple")]
@@ -535,7 +535,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
             stdin: Arc::new(Mutex::new(child.stdin.take())),
             stdout: Arc::new(Mutex::new(child.stdout.take())),
             stderr: Arc::new(Mutex::new(child.stderr.take())),
-            last_write_seq: Arc::new(StdMutex::new(0)),
+            write_progress: Arc::new(StdMutex::new(WriteProgress::default())),
             child,
         }),
     };
@@ -567,9 +567,10 @@ pub async fn write(params: Value) -> HandlerResult {
         /// Binary data to write
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
-        /// Optional monotonic per-process write sequence for reconnect replay
-        /// deduplication: a write with `seq <= last_write_seq` was already
-        /// applied before the transport died and is acknowledged as a no-op.
+        /// Optional monotonic per-process write sequence for reconnect replay:
+        /// a write with `seq <= last_seq` was already applied before the
+        /// transport died and is acknowledged as a no-op, and one cancelled
+        /// part way continues after the bytes already written.
         #[serde(default)]
         seq: Option<u64>,
     }
@@ -577,8 +578,9 @@ pub async fn write(params: Value) -> HandlerResult {
     let params: Params = parse_params(params)?;
 
     let data = params.data;
+    let seq = params.seq.filter(|&seq| seq > 0);
 
-    let (stdin, last_write_seq) = {
+    let (stdin, write_progress) = {
         let processes = registry().lock();
         let pipe = processes
             .get(&params.pid)
@@ -589,17 +591,23 @@ pub async fn write(params: Value) -> HandlerResult {
                     "not_found",
                 )
             })?;
-        (pipe.stdin.clone(), pipe.last_write_seq.clone())
+        (pipe.stdin.clone(), pipe.write_progress.clone())
     };
 
     let mut stdin_guard = stdin.lock().await;
-    if let Some(seq) = params.seq
-        && seq > 0
-        && *last_write_seq.lock().expect("last_write_seq lock") >= seq
-    {
-        return Ok(msgpack_map! {
-            "written" => data.len()
-        });
+    let mut written = 0;
+    if let Some(seq) = seq {
+        let progress = write_progress.lock().expect("write_progress lock");
+        if progress.last_seq >= seq {
+            return Ok(msgpack_map! {
+                "written" => data.len()
+            });
+        }
+        if let Some((partial_seq, partial_written)) = progress.partial
+            && partial_seq == seq
+        {
+            written = partial_written.min(data.len());
+        }
     }
     let Some(stdin) = stdin_guard.as_mut() else {
         return Err(RpcError::process_error_with_kind(
@@ -607,19 +615,29 @@ pub async fn write(params: Value) -> HandlerResult {
             "stdin_closed",
         ));
     };
-    stdin
-        .write_all(&data)
-        .await
-        .map_err(|e| RpcError::process_error(format!("Failed to write to stdin: {e}")))?;
-    // Note: if `end_session` aborts this task between `write_all` completing
-    // and updating `last_write_seq` below, a reconnect replay would duplicate
-    // this write (extremely narrow window; `write_all` is the last await).
-    if let Some(seq) = params.seq
-        && seq > 0
-    {
-        let mut last = last_write_seq.lock().expect("last_write_seq lock");
-        if seq > *last {
-            *last = seq;
+    // Record progress after every chunk the pipe accepts: the request can be
+    // cancelled at any await when the transport ends, and a replay must not
+    // write those bytes again.
+    while written < data.len() {
+        let n = stdin
+            .write(&data[written..])
+            .await
+            .map_err(|e| RpcError::process_error(format!("Failed to write to stdin: {e}")))?;
+        if n == 0 {
+            return Err(RpcError::process_error(
+                "Failed to write to stdin: write returned zero bytes",
+            ));
+        }
+        written += n;
+        if let Some(seq) = seq {
+            write_progress.lock().expect("write_progress lock").partial = Some((seq, written));
+        }
+    }
+    if let Some(seq) = seq {
+        let mut progress = write_progress.lock().expect("write_progress lock");
+        progress.partial = None;
+        if seq > progress.last_seq {
+            progress.last_seq = seq;
         }
     }
 

@@ -46,8 +46,10 @@ TRAMP-RPC works out of the box with no configuration. Common options:
 ** Persistent processes
 
 With ~tramp-rpc-persist-processes~ set, remote pipe processes (language
-servers, compilations, agents started with ~make-process~) survive a lost
-connection, for example after the laptop slept or the network changed.
+servers, agents started with ~make-process~) survive a lost connection,
+for example after the laptop slept or the network changed.  Processes
+with a PTY, such as ~M-x compile~ by default, do not: they run in a
+separate SSH session outside the daemon.
 The server runs as a daemon on the remote host, one per Emacs session and
 host, reached through a small proxy that SSH starts:
 
@@ -74,13 +76,13 @@ host, reached through a small proxy that SSH starts:
 
 ** Remote PATH lookup
 
-By default (~tramp-rpc-own-remote-path-from-server~ non-nil),
-~tramp-own-remote-path~ uses the ~PATH~ reported by ~system.info~ instead of
-spawning a login shell on the remote host.  In persistent daemon mode this
-reflects the ~PATH~ inherited from the SSH session that started the daemon.
-Set ~tramp-rpc-own-remote-path-from-server~ to ~nil~ if your remote ~PATH~
-is only extended by login-shell startup files (e.g. =~/.profile= or
-=~/.bash_profile=).
+By default ~tramp-own-remote-path~ runs the remote login shell to read
+~PATH~, like TRAMP's own methods.  Set
+~tramp-rpc-own-remote-path-from-server~ to non-nil to use the ~PATH~
+reported by ~system.info~ instead and skip that shell.  In persistent daemon
+mode this is the ~PATH~ inherited from the SSH session that started the
+daemon, so it misses entries that only login-shell startup files (e.g.
+=~/.profile= or =~/.bash_profile=) add.
 
 ** Customizing Nix Cross-Compiled Server Targets
 

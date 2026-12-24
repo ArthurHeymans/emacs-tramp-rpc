@@ -69,9 +69,19 @@ struct PipeBackend {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     stdout: Arc<Mutex<Option<ChildStdout>>>,
     stderr: Arc<Mutex<Option<ChildStderr>>>,
-    /// Highest client-supplied write sequence number applied to `stdin`, used
-    /// to deduplicate an in-flight `process.write` replayed after a reconnect.
-    last_write_seq: Arc<StdMutex<u64>>,
+    /// Client-supplied write sequence progress on `stdin`, used to resume an
+    /// in-flight `process.write` replayed after a reconnect.
+    write_progress: Arc<StdMutex<WriteProgress>>,
+}
+
+/// Progress of sequenced `process.write` requests on one pipe's stdin.
+#[derive(Default)]
+struct WriteProgress {
+    /// Highest sequence number written completely.
+    last_seq: u64,
+    /// Sequence number and bytes written of a write that was cancelled part
+    /// way, for example while blocked on a full pipe when the transport died.
+    partial: Option<(u64, usize)>,
 }
 
 struct PtyBackend {
