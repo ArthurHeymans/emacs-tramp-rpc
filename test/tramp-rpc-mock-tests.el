@@ -13910,6 +13910,51 @@ leave the probe process for the caller to delete."
       (should-not (process-get relay :tramp-rpc-suspended-writes))
       (should (equal (nreverse sent) '((1 . "AAA") (2 . "BBB")))))))
 
+(ert-deftest tramp-rpc-mock-test-persist-write-during-replay-goes-last ()
+  "A write made while saved writes are replayed is sent after all of them.
+Sending a saved write can run timers.  The daemon skips a sequence number
+below one it already wrote, so a timer's write must not overtake the
+saved writes still to be replayed."
+  (tramp-rpc-mock-test--with-persist ((old "persist-old")
+                                      (new "persist-new")
+                                      (relay "persist-relay"))
+    (let* ((vec (tramp-dissect-file-name "/rpc:persist-replay-timer:/tmp/"))
+           (old-conn (tramp-rpc-mock-test--transport old vec :transport-death t))
+           (new-conn (tramp-rpc-mock-test--transport new vec nil t))
+           (last-seq 0)
+           timer-wrote received)
+      (tramp-rpc-mock-test--track-relay relay vec 7 old)
+      (setf (tramp-rpc-remote-process-connection (tramp-rpc--remote-process relay))
+            old-conn)
+      (cl-letf (((symbol-function 'tramp-rpc--persist-schedule-reconnect) #'ignore))
+        (tramp-rpc--cleanup-managed-processes vec old))
+      (process-put relay :tramp-rpc-write-seq 2)
+      (process-put relay :tramp-rpc-suspended-writes
+                   (list (list :vec vec :pid 7 :data "AAA" :seq 1)
+                         (list :vec vec :pid 7 :data "BBB" :seq 2)))
+      (cl-letf (((symbol-function 'tramp-rpc--call)
+                 (lambda (_vec _method _params _conn) '((missing . []))))
+                ((symbol-function 'tramp-rpc--get-connection)
+                 (lambda (_vec) new-conn))
+                ((symbol-function 'tramp-rpc--call-async)
+                 (lambda (_vec method params cb _conn)
+                   (when (equal method "process.write")
+                     ;; A timer runs while the first saved write is sent.
+                     (unless timer-wrote
+                       (setq timer-wrote t)
+                       (tramp-rpc--write-remote-process vec 7 "CCC" relay))
+                     ;; Like the daemon: a sequence at or below the last one
+                     ;; written was already applied.
+                     (let ((seq (alist-get 'seq params)))
+                       (when (> seq last-seq)
+                         (setq last-seq seq)
+                         (push (tramp-rpc--binary-bytes (alist-get 'data params))
+                               received))))
+                   (funcall cb '(:result t)))))
+        (tramp-rpc--reattach-persisted-processes vec new-conn))
+      (should-not (process-get relay :tramp-rpc-suspended-writes))
+      (should (equal (nreverse received) '("AAA" "BBB" "CCC"))))))
+
 (ert-deftest tramp-rpc-mock-test-persist-takeover-replays-queued-stdin ()
   "Writes queued on a replaced live transport are replayed on the new one."
   (tramp-rpc-mock-test--with-persist ((old "persist-old")

@@ -493,34 +493,42 @@ its queue is gone and must not be created again.  Optional SEQ reuses a
 previously assigned sequence number when replaying after reconnect."
   (when (and (processp owner-process) (not (process-live-p owner-process)))
     (error "Process %s not running" (process-name owner-process)))
-  (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
-                     vec pid owner-process))
-         (queue (gethash queue-key tramp-rpc--process-write-queues))
-         (connection (or (and queue (tramp-rpc-write-queue-connection queue))
-                         (tramp-rpc--owner-connection owner-process)
-                         (tramp-rpc--ensure-connection vec)))
-         (write-seq (or seq (tramp-rpc--next-write-seq owner-process)))
-         (state (or queue
-                    (let ((q (tramp-rpc--make-write-queue
-                              :vec vec :pid pid :connection connection
-                              :connection-process
-                              (tramp-rpc-connection-process connection)
-                              :owner-process owner-process)))
-                      (puthash queue-key q tramp-rpc--process-write-queues)
-                      q))))
-    (cond
-     ((tramp-rpc-write-queue-failure state)
-      (tramp-rpc--signal-process-write-failure state))
-     ((not (tramp-rpc--process-write-queue-current-p state))
-      (tramp-rpc--process-write-queue-fail state :connection-replaced)
-      (tramp-rpc--signal-process-write-failure state))
-     (t
-      (setf (tramp-rpc-write-queue-pending state)
-            (tramp-rpc--fifo-push (tramp-rpc-write-queue-pending state)
-                                  (list :vec vec :pid pid
-                                        :data data :seq write-seq)))
-      (unless (tramp-rpc-write-queue-writing state)
-        (tramp-rpc--process-write-queue queue-key))))))
+  (if (and (null seq) (processp owner-process)
+           (process-get owner-process :tramp-rpc-suspended-writes))
+      ;; Saved writes are still being replayed.  The daemon drops a lower
+      ;; sequence number that arrives after a higher one, so go last.
+      (tramp-rpc--save-unsent-writes
+       owner-process
+       (list (list :vec vec :pid pid :data data
+                   :seq (tramp-rpc--next-write-seq owner-process))))
+    (let* ((queue-key (tramp-rpc--process-write-queue-key-for-owner
+                       vec pid owner-process))
+           (queue (gethash queue-key tramp-rpc--process-write-queues))
+           (connection (or (and queue (tramp-rpc-write-queue-connection queue))
+                           (tramp-rpc--owner-connection owner-process)
+                           (tramp-rpc--ensure-connection vec)))
+           (write-seq (or seq (tramp-rpc--next-write-seq owner-process)))
+           (state (or queue
+                      (let ((q (tramp-rpc--make-write-queue
+                                :vec vec :pid pid :connection connection
+                                :connection-process
+                                (tramp-rpc-connection-process connection)
+                                :owner-process owner-process)))
+                        (puthash queue-key q tramp-rpc--process-write-queues)
+                        q))))
+      (cond
+       ((tramp-rpc-write-queue-failure state)
+        (tramp-rpc--signal-process-write-failure state))
+       ((not (tramp-rpc--process-write-queue-current-p state))
+        (tramp-rpc--process-write-queue-fail state :connection-replaced)
+        (tramp-rpc--signal-process-write-failure state))
+       (t
+        (setf (tramp-rpc-write-queue-pending state)
+              (tramp-rpc--fifo-push (tramp-rpc-write-queue-pending state)
+                                    (list :vec vec :pid pid
+                                          :data data :seq write-seq)))
+        (unless (tramp-rpc-write-queue-writing state)
+          (tramp-rpc--process-write-queue queue-key)))))))
 
 (defun tramp-rpc--process-write-queue (queue-key)
   "Process the next pending write for QUEUE-KEY."
@@ -2076,18 +2084,21 @@ after reattach rather than silently dropped."
 (defun tramp-rpc--flush-suspended-writes (local-process)
   "Replay stdin writes saved when LOCAL-PROCESS was suspended."
   ;; Drop each write only once it is queued, so a failed replay saves the
-  ;; rest again on suspension.
-  (let ((saved (process-get local-process :tramp-rpc-suspended-writes)))
-    (while (and saved (process-live-p local-process))
-      (let ((item (car saved)))
-        (tramp-rpc--write-remote-process
-         (plist-get item :vec)
-         (plist-get item :pid)
-         (plist-get item :data)
-         local-process
-         (plist-get item :seq))
-        (setq saved (cdr saved))
-        (process-put local-process :tramp-rpc-suspended-writes saved)))))
+  ;; rest again on suspension.  Sending can run timers that save more writes,
+  ;; so read the list again for each one.
+  (let (item)
+    (while (and (process-live-p local-process)
+                (setq item (car (process-get local-process
+                                             :tramp-rpc-suspended-writes))))
+      (tramp-rpc--write-remote-process
+       (plist-get item :vec)
+       (plist-get item :pid)
+       (plist-get item :data)
+       local-process
+       (plist-get item :seq))
+      (process-put local-process :tramp-rpc-suspended-writes
+                   (delq item (process-get local-process
+                                           :tramp-rpc-suspended-writes))))))
 
 (defconst tramp-rpc--persist-ack-delay 0.5
   "Seconds to batch output acknowledgements before sending them.")
