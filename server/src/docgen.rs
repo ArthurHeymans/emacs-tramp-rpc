@@ -87,7 +87,7 @@ fn method_doc(method: &Method) -> Option<MethodDoc> {
             wire_name: "batch",
             category: "Batch",
             params: &["requests"],
-            description: "Execute up to 64 RPC requests in a single round-trip with bounded concurrency.",
+            description: "Execute up to 64 RPC requests in a single round-trip with bounded concurrency.  A request with ~barrier~ set runs alone, after all earlier and before all later ones.",
         },
         Method::FileStat => MethodDoc {
             wire_name: "file.stat",
