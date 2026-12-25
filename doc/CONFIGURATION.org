@@ -14,6 +14,10 @@ TRAMP-RPC works out of the box with no configuration. Common options:
 (setq tramp-rpc-majutsu-optimize t)
 (setq tramp-rpc-use-direnv t)
 
+;; Experimental (default: nil): refresh Magit status and Majutsu log buffers
+;; in one round trip, by sending what the previous refresh asked for at once
+(setq tramp-rpc-plan-refresh t)
+
 ;; Prefer building from source over downloading for release installs (default: nil)
 (setq tramp-rpc-deploy-prefer-build nil)
 

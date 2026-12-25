@@ -299,5 +299,106 @@
   (tramp-rpc-majutsu-test--live-edge-case
    "snapshot.max-new-file-size=1" '("--config=snapshot.max-new-file-size=0")))
 
+(ert-deftest tramp-rpc-majutsu-test-live-plan ()
+  "A planned refresh takes one request and renders the current workspace."
+  (skip-unless (getenv "TRAMP_RPC_TEST_SERVER"))
+  (skip-unless (tramp-rpc-majutsu--batching-p))
+  (let* ((tramp-rpc-deploy-never-deploy t)
+         (tramp-rpc-deploy-remote-binary-path (getenv "TRAMP_RPC_TEST_SERVER"))
+         (prefix (format "/rpc:%s:" (or (getenv "TRAMP_RPC_TEST_HOST") "localhost")))
+         (parent (make-temp-file (concat prefix "/tmp/tramp-rpc-majutsu-plan-") t))
+         (root (expand-file-name "first" parent))
+         (default-directory (file-name-as-directory root))
+         (tramp-rpc-plan-refresh t)
+         (tramp-rpc-plan--plans (make-hash-table :test 'equal))
+         ;; Relative ages can change between the renders being compared.
+         (majutsu-log-template-timestamp [:committer :timestamp])
+         (majutsu-log--compiled-template-cache nil)
+         (majutsu-log-sections-hook
+          '(majutsu-log-insert-logs majutsu-log-insert-status
+            majutsu-insert-workspaces majutsu-log-insert-conflicts))
+         (encode (symbol-function 'tramp-rpc-protocol-encode-request-with-id))
+         buffer)
+    (cl-flet*
+        ((jj (&rest args)
+           (should (= 0 (apply #'majutsu-process-jj '(nil nil) args))))
+         (text ()
+           (buffer-substring-no-properties (point-min) (point-max)))
+         (render-plainly ()
+           ;; A buffer of its own, with neither a plan nor prefetching.
+           (let ((tramp-rpc-plan-refresh nil)
+                 (tramp-rpc-majutsu-optimize nil)
+                 (plain (generate-new-buffer " *tramp-rpc-majutsu-plain*")))
+             (unwind-protect
+                 (with-current-buffer plain
+                   (setq default-directory (file-name-as-directory root))
+                   (majutsu-log-mode)
+                   (majutsu-refresh-buffer)
+                   (text))
+               (kill-buffer plain))))
+         (refresh ()
+           (let (methods rendered)
+             (cl-letf (((symbol-function
+                         'tramp-rpc-protocol-encode-request-with-id)
+                        (lambda (method params)
+                          (push method methods)
+                          (funcall encode method params))))
+               (with-current-buffer buffer
+                 (majutsu-refresh)
+                 (setq rendered (text)))
+               (let ((end (+ (float-time) 0.3)))
+                 (while (< (float-time) end)
+                   (accept-process-output nil 0.05))))
+             (should (equal rendered (render-plainly)))
+             (cons rendered methods))))
+      (unwind-protect
+          (progn
+            (make-directory root)
+            (jj "git" "init")
+            (write-region "first\n" nil "file.txt" nil 'silent)
+            (setq buffer (majutsu-log-setup-buffer))
+            (pcase-dolist
+                (`(,change ,expected)
+                 `((ignore "A file.txt")
+                   (,(lambda () (write-region "x\n" nil "new.txt" nil 'silent))
+                    "A new.txt")
+                   (,(lambda () (jj "commit" "-m" "from outside"))
+                    "from outside")
+                   (,(lambda () (jj "workspace" "add" "../second"))
+                    "second")))
+              (funcall change)
+              (pcase-let ((`(,rendered . ,methods) (refresh)))
+                (should (equal methods '("batch")))
+                (should (string-search expected rendered))))
+            ;; Other sections need another plan, noticed before sending.
+            (let ((majutsu-log-sections-hook '(majutsu-log-insert-logs)))
+              (should-not (member "batch" (cdr (refresh))))
+              (should (equal (cdr (refresh)) '("batch"))))
+            ;; Conflict queries name the working-copy commit, so no recording
+            ;; predicts them.  They must still render, while other states
+            ;; keep their plans.
+            (jj "new" "-m" "left")
+            (write-region "left\n" nil "file.txt" nil 'silent)
+            (jj "new" "-m" "right" "@--")
+            (write-region "right\n" nil "file.txt" nil 'silent)
+            (jj "new" "-m" "merged" "@" "description(exact:\"left\\n\")")
+            (dotimes (_ 2)
+              (should (string-search "conflict" (car (refresh)))))
+            (let ((majutsu-log-sections-hook '(majutsu-log-insert-logs)))
+              (should (equal (cdr (refresh)) '("batch")))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (delete-directory parent t)
+        (tramp-rpc-cleanup-all-connections)))))
+
+(ert-deftest tramp-rpc-majutsu-test-plan-repeats-only-queries ()
+  "Commands whose arguments merely contain a query are not repeated."
+  (dolist (args '(("log") ("--no-pager" "--color=always" "status")
+                  ("--config" "a.b=1" "workspace" "list")))
+    (should (tramp-rpc-majutsu--plan-classify "jj" args)))
+  (dolist (args '(("new") ("-R" "log" "new") ("--config" "log" "new")
+                  ("--repository" "status" "describe") ("workspace" "add" "list")
+                  ("file" "untrack" "list") ("log" "--patch" "--tool=x")))
+    (should-not (tramp-rpc-majutsu--plan-classify "jj" args))))
+
 (provide 'tramp-rpc-majutsu-tests)
 ;;; tramp-rpc-majutsu-tests.el ends here

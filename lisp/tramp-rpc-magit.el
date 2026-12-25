@@ -37,6 +37,7 @@
 (require 'tramp-rpc-transport)
 (require 'tramp-rpc-environment)
 (require 'tramp-rpc-cache)
+(require 'tramp-rpc-plan)
 
 ;; Functions from magit-section.el.
 (autoload 'magit-section-show "magit-section")
@@ -45,8 +46,9 @@
 (autoload 'projectile-dir-files-alien "projectile")
 (autoload 'projectile-time-seconds "projectile")
 
-;; Variables from magit-diff.el.
+;; Variables from magit-diff.el and magit-mode.el.
 (defvar magit-diff-adjust-tab-width)
+(defvar magit--refresh-cache)
 
 (defvar tramp-rpc-magit--magit-enabled nil
   "Non-nil when Magit integrations are installed.")
@@ -325,7 +327,7 @@ containing characters such as `|' cannot collide with a different argv vector."
 
 (defconst tramp-rpc-magit--readonly-git-subcommands
   '("cat-file" "describe" "diff" "for-each-ref" "log" "ls-files"
-    "ls-tree" "merge-base" "rev-list" "rev-parse" "status")
+    "ls-tree" "merge-base" "name-rev" "rev-list" "rev-parse" "status")
   "Git subcommands that are read-only and may be served from the Magit cache.")
 
 (defconst tramp-rpc-magit--state-files
@@ -1403,7 +1405,10 @@ all Magit caches go, including prefetched status."
                       (not (tramp-rpc-magit--section-slot section 'painted)))))
     (if (eq (tramp-rpc-magit--section-slot section 'type) 'file)
         (tramp-rpc-magit--prefetch-file-section section)
-      (when (null (tramp-rpc-magit--get-process-cache))
+      ;; After a planned refresh there is no snapshot to rebuild, and the
+      ;; section needs less than a whole one.
+      (unless (or tramp-rpc-plan-refresh
+                  (tramp-rpc-magit--get-process-cache))
         (tramp-rpc-magit--prefetch default-directory)))))
 
 (defun tramp-rpc-magit--section-show-advice (orig section)
@@ -1469,6 +1474,22 @@ The git index rewrites of the refresh do not clear its caches.  ORIG-FUN is
       (tramp-rpc-magit--status-refresh-buffer orig-fun args)
     (apply orig-fun args)))
 
+(defconst tramp-rpc-magit--plan-inputs
+  '(magit-status-sections-hook magit-status-headers-hook
+    magit-git-global-arguments
+    magit-buffer-diff-args magit-buffer-diff-files
+    magit-buffer-log-args magit-buffer-log-files)
+  "Variables that select what a Magit status refresh asks for.")
+
+(defun tramp-rpc-magit--plan-classify (program args)
+  "Return how a refresh plan may repeat PROGRAM with ARGS.
+See `tramp-rpc-plan--step-kind'."
+  (when (equal (file-name-nondirectory program) "git")
+    (let ((core-args (tramp-rpc-magit--strip-git-prefix-args args)))
+      (cond ((member "--ext-diff" core-args) nil) ; Runs a configured program.
+            ((tramp-rpc-magit--git-cacheable-args-p core-args) 'query)
+            ((equal core-args '("update-index" "--refresh")) 'barrier)))))
+
 (defun tramp-rpc-magit--status-refresh-buffer (orig-fun args)
   "Call ORIG-FUN with ARGS to refresh the status buffer with prefetching."
   (unless tramp-rpc-magit--status-setup-prefetch-active
@@ -1488,7 +1509,18 @@ The git index rewrites of the refresh do not clear its caches.  ORIG-FUN is
     ;; The scoped clear above drops stale metadata.  Fresh metadata prefetched
     ;; during the refresh must survive so lazy Magit sections can reuse it.
     (condition-case err
-        (apply orig-fun args)
+        (if tramp-rpc-plan-refresh
+            (tramp-rpc-plan-run
+             (mapcar #'symbol-value tramp-rpc-magit--plan-inputs)
+             #'tramp-rpc-magit--plan-classify
+             (lambda ()
+               (let ((tramp-rpc-magit--allow-process-cache nil)
+                     ;; Answers Magit remembers from before the refresh would
+                     ;; be missing from the plan.
+                     (magit--refresh-cache (list (cons 0 0))))
+                 (apply orig-fun args)))
+             (lambda () (apply orig-fun args)))
+          (apply orig-fun args))
       (error
        (tramp-rpc-magit--clear-caches-for-directory default-directory)
        (signal (car err) (cdr err))))))

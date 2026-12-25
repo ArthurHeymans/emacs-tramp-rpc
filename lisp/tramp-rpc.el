@@ -3572,6 +3572,7 @@ Removes advice and cleans up async processes."
   ;; Unload helper modules explicitly.  Their standard feature unload
   ;; functions perform module-specific cleanup.
   (dolist (feature '(tramp-rpc-advice tramp-rpc-magit tramp-rpc-majutsu
+                     tramp-rpc-plan
                      tramp-rpc-notify
                      tramp-rpc-cache
                      tramp-rpc-process tramp-rpc-environment
