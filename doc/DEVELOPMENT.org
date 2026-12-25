@@ -49,6 +49,7 @@ The Emacs Lisp client is strictly layered; each module only =require=s modules b
 | ~tramp-rpc.el~             | TRAMP file handlers and registration                  |
 | ~tramp-rpc-magit.el~       | Magit/Projectile parallel prefetch & process cache    |
 | ~tramp-rpc-majutsu.el~     | Majutsu refresh-local query batching & root memo      |
+| ~tramp-rpc-plan.el~        | Recorded refreshes replayed as one request (opt-in)   |
 | ~tramp-rpc-advice.el~      | Advice for process I/O, VC, and Eglot integration     |
 | ~tramp-rpc-process.el~     | Async pipe processes & RPC PTY support                |
 | ~tramp-rpc-notify.el~      | Public ~file-notify~ descriptors on server watches    |
@@ -66,6 +67,7 @@ The Emacs Lisp client is strictly layered; each module only =require=s modules b
 - *Strict protocol matching*: At startup, the client checks exact equality of ~protocol_revision~ from ~system.info~. Older or mismatched servers are rejected immediately; there is no backward-compatible negotiation.
 - *Cache & watch hooks (~tramp-rpc-cache.el~)*: Derived caches (such as Magit's ancestor scans and prefetched status) subscribe via ~tramp-rpc-cache-invalidate-functions~ and ~tramp-rpc-fs-events-functions~.
 - *Majutsu batching (~tramp-rpc-majutsu.el~)*: Snapshots the working copy via ~jj op log~ to pin log/workspace/conflict queries to a single operation ID via ~commands.run_parallel~, while running status unpinned. Requires Majutsu's in-memory stderr-buffer support; mutations, editors, signing, and custom repo/op/log args bypass batching.
+- *Refresh plans (~tramp-rpc-plan.el~)*: Records the RPCs of an ordinary refresh, then sends them as one ~batch~ and renders only from its reply. A plan predicts requests, never results: an unpredicted request is not sent, and the refresh starts over without a plan. ~benchmark/benchmark-refresh.el~ counts the frames on the wire.
 
 * Compatibility & Semantics Notes
 

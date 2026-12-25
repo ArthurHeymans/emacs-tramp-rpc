@@ -18,6 +18,7 @@
 (require 'tramp-rpc-hops)
 (require 'tramp-rpc-transport)
 (require 'tramp-rpc-environment)
+(require 'tramp-rpc-plan)
 
 (declare-function majutsu-jj--executable "ext:majutsu-jj" ())
 (declare-function majutsu-process-jj-arguments "ext:majutsu-jj" (args))
@@ -30,6 +31,10 @@
 (defvar majutsu-jj-global-arguments)
 (defvar majutsu-jj--conflicted-files-template)
 (defvar majutsu-log-sections-hook)
+(defvar majutsu-jj-environment)
+(defvar majutsu-jj-diffstat-columns)
+(defvar majutsu-buffer-log-args)
+(defvar majutsu-buffer-log-filesets)
 
 (defcustom tramp-rpc-majutsu-optimize t
   "Whether to batch built-in Majutsu log sections on RPC workspaces.
@@ -185,20 +190,65 @@ single environment, so group queries by their effective environment."
              groups))
           (setq tramp-rpc-majutsu--connection connection))))))
 
+(defconst tramp-rpc-majutsu--plan-inputs
+  '(majutsu-log-sections-hook majutsu-jj-global-arguments
+    majutsu-jj-environment majutsu-jj-diffstat-columns
+    majutsu-buffer-log-args majutsu-buffer-log-filesets)
+  "Variables that select what a Majutsu log refresh asks for.")
+
+(defconst tramp-rpc-majutsu--query-subcommands
+  '(("log") ("status") ("workspace" "list") ("workspace" "root")
+    ("file" "list") ("op" "log"))
+  "The jj subcommands a refresh plan may repeat.
+They change nothing but the working-copy snapshot, and aliases cannot
+redefine them.  The `file show' of conflicts is left out on purpose: it names
+the working-copy commit, which the snapshot of the next refresh replaces.")
+
+(defun tramp-rpc-majutsu--plan-classify (program args)
+  "Return how a refresh plan may repeat PROGRAM with ARGS.
+Every query is a barrier because it may snapshot the working copy first, and
+must then see the operations of the queries before it.
+See `tramp-rpc-plan--step-kind'."
+  (when (equal (file-name-nondirectory program) "jj")
+    ;; Stop at an option that is not known: its value could look like a query.
+    (while (let ((arg (or (car args) "")))
+             (or (string-match-p "\\`--[a-z-]+=" arg)
+                 (member arg '("--no-pager" "--quiet" "--ignore-working-copy"))
+                 (and (member arg '("--color" "--config" "--config-file"))
+                      (pop args))))
+      (pop args))
+    (and (not (cl-some (lambda (arg) (string-prefix-p "--tool" arg)) args))
+         (cl-some (lambda (subcommand)
+                    (equal subcommand (seq-take args (length subcommand))))
+                  tramp-rpc-majutsu--query-subcommands)
+         'barrier)))
+
+(defun tramp-rpc-majutsu--refresh-prefetched (refresh)
+  "Call log refresh function REFRESH after prefetching its queries."
+  (let ((tramp-rpc-majutsu--cache (make-hash-table :test 'equal))
+        (tramp-rpc-majutsu--connection nil))
+    ;; Prefetch is opportunistic.  Never swallow rendering errors or quits,
+    ;; and never cache partial results after a transport failure.
+    (condition-case err
+        (tramp-rpc-majutsu--prefetch)
+      (error
+       (clrhash tramp-rpc-majutsu--cache)
+       (tramp-rpc--debug "Majutsu prefetch skipped: %s" (error-message-string err))))
+    (funcall refresh)))
+
 (defun tramp-rpc-majutsu--refresh (orig &rest args)
-  "Prefetch around ORIG log refresh with ARGS, only on RPC workspaces."
-  (if (not (tramp-rpc-majutsu--rpc-p))
-      (apply orig args)
-    (let ((tramp-rpc-majutsu--cache (make-hash-table :test 'equal))
-          (tramp-rpc-majutsu--connection nil))
-      ;; Prefetch is opportunistic.  Never swallow rendering errors or quits,
-      ;; and never cache partial results after a transport failure.
-      (condition-case err
-          (tramp-rpc-majutsu--prefetch)
-        (error
-         (clrhash tramp-rpc-majutsu--cache)
-         (tramp-rpc--debug "Majutsu prefetch skipped: %s" (error-message-string err))))
-      (apply orig args))))
+  "Batch the queries of ORIG log refresh with ARGS, only on RPC workspaces."
+  (let* ((refresh (lambda () (apply orig args)))
+         (ordinary (lambda ()
+                     (if (tramp-rpc-majutsu--rpc-p)
+                         (tramp-rpc-majutsu--refresh-prefetched refresh)
+                       (funcall refresh)))))
+    (if (and tramp-rpc-plan-refresh
+             (tramp-rpc--managed-file-name-p default-directory))
+        (tramp-rpc-plan-run
+         (mapcar #'symbol-value tramp-rpc-majutsu--plan-inputs)
+         #'tramp-rpc-majutsu--plan-classify refresh ordinary)
+      (funcall ordinary))))
 
 (defun tramp-rpc-majutsu--insert-output (destination output)
   "Insert OUTPUT at point in buffer DESTINATION, or discard it if nil."
@@ -214,8 +264,8 @@ single environment, so group queries by their effective environment."
   "Serve an exact prefetched invocation or call ORIG with PROGRAM and ARGS.
 INFILE, DESTINATION and DISPLAY retain Majutsu's `process-file' semantics."
   (let ((data
-         (when (and tramp-rpc-majutsu--cache
-                    (tramp-rpc-majutsu--rpc-p)
+         (when (and (or tramp-rpc-majutsu--cache (tramp-rpc-plan-active-p))
+                    (tramp-rpc--managed-file-name-p default-directory)
                     (null infile) (null display)
                     (majutsu--process-file-supported-p infile destination)
                     ;; Batch results cannot reconstruct stdout/stderr
@@ -223,15 +273,25 @@ INFILE, DESTINATION and DISPLAY retain Majutsu's `process-file' semantics."
                     ;; legacy stderr-file destinations on the normal path.
                     (consp destination)
                     (not (eq (cadr destination) t))
-                    (not (stringp (cadr destination)))
+                    (not (stringp (cadr destination))))
+           (let* ((vec (tramp-dissect-file-name default-directory))
+                  (env (tramp-rpc-majutsu--environment vec args)))
+             (cond
+              ((and (tramp-rpc-plan-active-p)
+                    (tramp-rpc-majutsu--plan-classify program args))
+               ;; A plan can repeat a synchronous call, not a process.  Other
+               ;; commands may need Emacs to serve an editor or pinentry.
+               (tramp-rpc--call
+                vec "process.run"
+                `((cmd . ,program) (args . ,(vconcat args))
+                  (cwd . ,(tramp-rpc--path-to-bin
+                           (tramp-file-local-name default-directory)))
+                  (env . ,env))))
+              ((and tramp-rpc-majutsu-optimize
                     (eq tramp-rpc-majutsu--connection
-                        (tramp-rpc--get-connection
-                         (tramp-dissect-file-name default-directory))))
-           (gethash (tramp-rpc-majutsu--key
-                     program args
-                     (tramp-rpc-majutsu--environment
-                      (tramp-dissect-file-name default-directory) args))
-                    tramp-rpc-majutsu--cache))))
+                        (tramp-rpc--get-connection vec)))
+               (gethash (tramp-rpc-majutsu--key program args env)
+                        tramp-rpc-majutsu--cache)))))))
     (if (not data)
         (progn
           ;; An unexpected command may mutate jj.  Stop serving this snapshot

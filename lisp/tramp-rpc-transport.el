@@ -467,12 +467,23 @@ a quit.  Only an ambiguously framed write retires the generation; see
          (progn ,@body)
        (tramp-rpc--release-pending-requests ,conn ,ids))))
 
+(defvar tramp-rpc--call-interceptor nil
+  "Function standing in for the transport in `tramp-rpc--call', or nil.
+It is called with a function making the actual call, the connection vector,
+the method and the parameters, and returns the result of the call.")
+
+(defvar tramp-rpc--frame-guard nil
+  "Function called with the connection before each request frame, or nil.
+A non-local exit prevents the frame from being sent.")
+
 (defun tramp-rpc--send-request-frame (conn vec bytes event)
   "Write request frame BYTES to generation CONN for VEC.
 EVENT describes the interrupted operation for transport diagnostics.
 A user quit inside the write leaves frame delivery ambiguous, so the
 generation is retired.  Quits before or after a complete write keep the
 transport usable and must not disconnect its other users."
+  (when tramp-rpc--frame-guard
+    (funcall tramp-rpc--frame-guard conn))
   (condition-case interrupted
       (process-send-string (tramp-rpc-connection-process conn) bytes)
     (quit
@@ -1882,9 +1893,18 @@ Returns the request ID."
   "Call METHOD with PARAMS on the RPC server for VEC.
 CONNECTION, when non-nil, is the captured connection generation to use.
 Returns the result or signals an error."
-  (tramp-rpc--call-with-timeout
-   vec method params (tramp-rpc--configured-call-timeout)
-   (tramp-rpc--configured-poll-interval) connection))
+  (cl-flet ((call ()
+              (tramp-rpc--call-with-timeout
+               vec method params (tramp-rpc--configured-call-timeout)
+               (tramp-rpc--configured-poll-interval) connection)))
+    (if tramp-rpc--call-interceptor
+        (funcall tramp-rpc--call-interceptor
+                 ;; Whatever runs while the call waits is on its own.
+                 (lambda ()
+                   (let (tramp-rpc--call-interceptor tramp-rpc--frame-guard)
+                     (call)))
+                 vec method params)
+      (call))))
 
 (defun tramp-rpc--probe-live-connection (vec conn process method)
   "Probe CONN after a timeout to detect a dead connection for VEC.

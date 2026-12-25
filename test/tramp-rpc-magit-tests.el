@@ -652,5 +652,200 @@
       (magit-refresh)
       (should (string-match-p "external change" (tramp-rpc-magit-test--expand))))))
 
+(ert-deftest tramp-rpc-magit-test-config-writes-are-not-queries ()
+  "Git reads options only before the configuration key."
+  (should (tramp-rpc-magit--git-config-readonly-p '("--get" "a.b")))
+  (should (tramp-rpc-magit--git-config-readonly-p '("-z" "a.b")))
+  (dolist (args '(("a.b" "--get") ("--global" "a.b" "--list") ("a.b" "c")))
+    (should-not (tramp-rpc-magit--git-config-readonly-p args))))
+
+;; Refresh plans
+
+(defun tramp-rpc-magit-test--methods (thunk)
+  "Return the methods of all request frames written while THUNK runs."
+  (let (methods)
+    (cl-letf* ((encode (symbol-function 'tramp-rpc-protocol-encode-request-with-id))
+               ((symbol-function 'tramp-rpc-protocol-encode-request-with-id)
+                (lambda (method params)
+                  (push method methods)
+                  (funcall encode method params))))
+      (funcall thunk)
+      ;; Include whatever the refresh left to timers and process output.
+      (let ((end (+ (float-time) 0.3)))
+        (while (< (float-time) end)
+          (accept-process-output nil 0.05))))
+    (nreverse methods)))
+
+(defun tramp-rpc-magit-test--rendered ()
+  "Return the current buffer's text, faces and sections in comparable form."
+  (list (buffer-substring-no-properties (point-min) (point-max))
+        (let ((pos (point-min)) faces)
+          (while (< pos (point-max))
+            (push (cons pos (get-text-property pos 'font-lock-face)) faces)
+            (setq pos (next-single-property-change
+                       pos 'font-lock-face nil (point-max))))
+          faces)
+        (mapcar (lambda (section)
+                  (list (oref section type) (format "%S" (oref section value))
+                        (oref section hidden)
+                        (marker-position (oref section start))))
+                (tramp-rpc-magit-test--sections))))
+
+(defun tramp-rpc-magit-test--plain-render ()
+  "Render the status of `default-directory' in a new buffer without batching."
+  (let ((tramp-rpc-plan-refresh nil)
+        (directory default-directory)
+        buffer)
+    (tramp-rpc-magit-disable)
+    (unwind-protect
+        (save-current-buffer
+          ;; Do not find and reuse the buffer under test.
+          (cl-letf (((symbol-function 'magit-get-mode-buffer) #'ignore))
+            (setq buffer (magit-status-setup-buffer directory)))
+          (with-current-buffer buffer
+            (tramp-rpc-magit-test--rendered)))
+      (when buffer (kill-buffer buffer))
+      (tramp-rpc-magit-enable))))
+
+(defmacro tramp-rpc-magit-test--with-plan (buffer &rest body)
+  "Open a status BUFFER whose refreshes use plans, and run BODY."
+  (declare (indent 1) (debug (symbolp body)))
+  `(tramp-rpc-magit-test--with-repo
+     (let ((tramp-rpc-plan-refresh t)
+           (tramp-rpc-plan--plans (make-hash-table :test 'equal))
+           (magit-status-mode-hook nil))
+       (tramp-rpc-magit-test--rich-fixture)
+       (let ((,buffer (save-current-buffer
+                        (magit-status-setup-buffer default-directory))))
+         ,@body))))
+
+(defun tramp-rpc-magit-test--refresh (buffer)
+  "Refresh BUFFER, check it against a plain render, and return the methods."
+  (with-current-buffer buffer
+    (let ((methods (tramp-rpc-magit-test--methods #'magit-refresh)))
+      (should (equal (tramp-rpc-magit-test--rendered)
+                     (tramp-rpc-magit-test--plain-render)))
+      methods)))
+
+(ert-deftest tramp-rpc-magit-test-plan-refreshes-in-one-request ()
+  "Everyday changes are rendered correctly from a single request."
+  (tramp-rpc-magit-test--with-plan buffer
+    (pcase-dolist
+        (`(,change ,expected)
+         `((ignore "saved change")
+           (,(lambda () (tramp-rpc-magit-test--write "tracked.txt" "again\n"))
+            "+again")
+           (,(lambda () (tramp-rpc-magit-test--write "second.txt" "new\n"))
+            "Untracked files (2)")
+           (,(lambda () (tramp-rpc-magit-test--git "add" "tracked.txt"))
+            "Staged changes (3)")
+           (,(lambda () (tramp-rpc-magit-test--git "commit" "-m" "from outside"))
+            "from outside")
+           (,(lambda () (tramp-rpc-magit-test--git "tag" "v2")) "v2")))
+      (funcall change)
+      (should (equal (tramp-rpc-magit-test--refresh buffer) '("batch")))
+      (with-current-buffer buffer
+        (should (string-search expected (buffer-string)))))))
+
+(ert-deftest tramp-rpc-magit-test-plan-miss-starts-over ()
+  "A request the plan lacks is not sent into a half-rendered buffer."
+  (tramp-rpc-magit-test--with-plan buffer
+    (progn
+      (with-current-buffer buffer
+        (goto-char (oref (magit-get-section '((stashes . "refs/stash") (status)))
+                         start)))
+      (tramp-rpc-magit-test--git "stash" "push")
+      (tramp-rpc-magit-test--git "checkout" "other")
+      (let ((methods (tramp-rpc-magit-test--refresh buffer)))
+        (should (equal (car methods) "batch"))
+        (should (length> methods 20)))
+      (with-current-buffer buffer
+        (should (eq (oref (magit-current-section) type) 'stashes))))
+    ;; The plan now covers both branches, and learns the dirty worktree.
+    (tramp-rpc-magit-test--git "checkout" "main")
+    (tramp-rpc-magit-test--refresh buffer)
+    (dolist (branch '("other" "main" "other"))
+      (tramp-rpc-magit-test--git "checkout" branch)
+      (should (equal (tramp-rpc-magit-test--refresh buffer) '("batch"))))))
+
+(ert-deftest tramp-rpc-magit-test-plan-miss-keeps-other-buffers ()
+  "Starting over clears the status buffer, not one a section switched to."
+  (tramp-rpc-magit-test--with-plan buffer
+    (with-temp-buffer
+      (insert "unsaved")
+      (let* ((other (current-buffer))
+             (extra nil)
+             (magit-status-sections-hook
+              (append magit-status-sections-hook
+                      (list (lambda ()
+                              (when extra
+                                (with-current-buffer other
+                                  (let ((default-directory
+                                         tramp-rpc-magit-test--root))
+                                    (magit-git-string "rev-parse" "HEAD^{tree}")))))))))
+        (tramp-rpc-magit-test--refresh buffer)
+        (setq extra t)
+        (should (length> (tramp-rpc-magit-test--refresh buffer) 1))
+        (should (equal (buffer-string) "unsaved"))
+        (should (equal (tramp-rpc-magit-test--refresh buffer) '("batch")))))))
+
+(ert-deftest tramp-rpc-magit-test-plan-survives-refused-batch ()
+  "A batch the server refuses does not keep the buffer from refreshing."
+  (tramp-rpc-magit-test--with-plan buffer
+    (tramp-rpc-magit-test--refresh buffer)
+    (maphash (lambda (key steps)
+               ;; One request more than the server accepts.
+               (puthash key (append steps (make-list 64 (car steps)))
+                        tramp-rpc-plan--plans))
+             tramp-rpc-plan--plans)
+    (should (length> (tramp-rpc-magit-test--refresh buffer) 1))
+    (should-not (equal (car (tramp-rpc-magit-test--refresh buffer)) "batch"))))
+
+(ert-deftest tramp-rpc-magit-test-plan-does-not-silently-reconnect ()
+  "Losing the connection while rendering abandons the plan with a message."
+  (tramp-rpc-magit-test--with-plan buffer
+    (let* ((lose nil)
+           (messages nil)
+           (magit-status-sections-hook
+            (cons (lambda ()
+                    (when lose
+                      (setq lose nil)
+                      (tramp-rpc-cleanup-connection
+                       (tramp-dissect-file-name default-directory))))
+                  magit-status-sections-hook)))
+      (tramp-rpc-magit-test--refresh buffer)
+      (setq lose t)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (when format (push (apply #'format format args) messages)))))
+        (tramp-rpc-magit-test--refresh buffer))
+      (should (cl-find "without a plan" messages :test #'string-search)))))
+
+(ert-deftest tramp-rpc-magit-test-plan-records-again-for-other-inputs ()
+  "Changed sections or options are noticed before anything is sent."
+  (tramp-rpc-magit-test--with-plan buffer
+    (let ((magit-status-sections-hook
+           (append magit-status-sections-hook '(magit-insert-tracked-files))))
+      (should-not (member "batch" (tramp-rpc-magit-test--refresh buffer)))
+      (should (equal (tramp-rpc-magit-test--refresh buffer) '("batch"))))
+    (let ((process-environment (cons "GIT_LITERAL_PATHSPECS=1" process-environment)))
+      (should-not (member "batch" (tramp-rpc-magit-test--refresh buffer))))
+    (should (equal (tramp-rpc-magit-test--refresh buffer) '("batch")))))
+
+(ert-deftest tramp-rpc-magit-test-plan-never-repeats-changing-commands ()
+  "A section that changes the repository runs once per refresh, unbatched."
+  (tramp-rpc-magit-test--with-plan buffer
+    (cl-letf* (((symbol-function 'tramp-rpc-magit-test--change-config)
+                (lambda () (magit-call-git "config" "--add" "test.count" "1")))
+               (magit-status-sections-hook
+                (cons 'tramp-rpc-magit-test--change-config
+                      magit-status-sections-hook)))
+      (with-current-buffer buffer
+        (dotimes (_ 3)
+          (should-not (equal '("batch")
+                             (tramp-rpc-magit-test--methods #'magit-refresh)))))
+      (should (equal (tramp-rpc-magit-test--git "config" "--get-all" "test.count")
+                     "1\n1\n1")))))
+
 (provide 'tramp-rpc-magit-tests)
 ;;; tramp-rpc-magit-tests.el ends here

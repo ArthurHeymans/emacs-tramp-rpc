@@ -102,6 +102,10 @@ where
 }
 
 /// Execute multiple RPC requests in a single batch
+///
+/// Requests run concurrently, except that one marked `barrier` starts only
+/// after every earlier request has finished and finishes before any later one
+/// starts.
 async fn batch_execute(params: Value) -> HandlerResult {
     #[derive(serde::Deserialize)]
     struct BatchParams {
@@ -117,6 +121,8 @@ async fn batch_execute(params: Value) -> HandlerResult {
         method: Method,
         #[serde(default = "default_params")]
         params: Value,
+        #[serde(default)]
+        barrier: bool,
     }
 
     let batch_params: BatchParams = parse_params(params)?;
@@ -126,7 +132,17 @@ async fn batch_execute(params: Value) -> HandlerResult {
         )));
     }
 
-    let results = bounded_batch_futures(batch_params.requests.into_iter().map(|req| async move {
+    // Each barrier is a group of its own; `flat_map` finishes one group before
+    // it starts the next.
+    let mut groups: Vec<Vec<BatchRequest>> = Vec::new();
+    for request in batch_params.requests {
+        match groups.last_mut() {
+            Some(group) if !request.barrier && !group[0].barrier => group.push(request),
+            _ => groups.push(vec![request]),
+        }
+    }
+
+    let run = |req: BatchRequest| async move {
         // Batch subrequests have no request id of their own; route them
         // directly to the handlers instead of round-tripping through a
         // synthetic Request/Response pair.
@@ -138,27 +154,29 @@ async fn batch_execute(params: Value) -> HandlerResult {
             Err(error) => msgpack_map! { "error" => error.into_value() },
         };
         Ok::<Value, RpcError>(result)
-    }))
-    .try_fold(
-        (Vec::new(), 0usize),
-        |(mut results, size), result| async move {
-            let result_size = encoded_msgpack_len(&result).map_err(|error| {
-                RpcError::internal_error(format!("Failed to encode batch entry: {error}"))
-            })?;
-            let size = size
-                .checked_add(result_size)
-                .ok_or_else(|| RpcError::internal_error("Batch response size overflow"))?;
-            if size > crate::MAX_FRAME_SIZE {
-                return Err(RpcError::internal_error(
-                    "Batch response exceeds maximum frame size",
-                ));
-            }
-            results.push(result);
-            Ok((results, size))
-        },
-    )
-    .await
-    .map(|(results, _)| results)?;
+    };
+    let results = futures::stream::iter(groups)
+        .flat_map(|group| bounded_batch_futures(group.into_iter().map(run)))
+        .try_fold(
+            (Vec::new(), 0usize),
+            |(mut results, size), result| async move {
+                let result_size = encoded_msgpack_len(&result).map_err(|error| {
+                    RpcError::internal_error(format!("Failed to encode batch entry: {error}"))
+                })?;
+                let size = size
+                    .checked_add(result_size)
+                    .ok_or_else(|| RpcError::internal_error("Batch response size overflow"))?;
+                if size > crate::MAX_FRAME_SIZE {
+                    return Err(RpcError::internal_error(
+                        "Batch response exceeds maximum frame size",
+                    ));
+                }
+                results.push(result);
+                Ok((results, size))
+            },
+        )
+        .await
+        .map(|(results, _)| results)?;
 
     Ok(msgpack_map! { "results" => Value::Array(results) })
 }
@@ -285,6 +303,53 @@ mod tests {
                 .expect("ordered batch result");
             assert!(value.ends_with(format!("/batch-order-{index}").as_bytes()));
         }
+    }
+
+    #[tokio::test]
+    async fn batch_barrier_separates_earlier_and_later_requests() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let request = |script: &str, barrier: bool| {
+            msgpack_map! {
+                "method" => "process.run",
+                "params" => msgpack_map! {
+                    "cmd" => "/bin/sh",
+                    "args" => Value::Array(vec!["-c".into(), script.into()]),
+                    "cwd" => tmp.path().to_str().unwrap(),
+                },
+                "barrier" => barrier,
+            }
+        };
+        // The barrier is wrong if it overtakes the slow request before it or
+        // is overtaken by the fast one behind it.
+        let result = batch_execute(msgpack_map! {
+            "requests" => Value::Array(vec![
+                request("sleep 0.2; echo old > state", false),
+                request("cat state; sleep 0.2; echo new > state", true),
+                request("cat state", false),
+            ]),
+        })
+        .await
+        .expect("batch with a barrier");
+        #[derive(serde::Deserialize)]
+        struct Output {
+            #[serde(with = "serde_bytes")]
+            stdout: Vec<u8>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            result: Output,
+        }
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            results: Vec<Entry>,
+        }
+        let reply: Reply = from_value(result).unwrap();
+        let stdout: Vec<_> = reply
+            .results
+            .iter()
+            .map(|entry| entry.result.stdout.as_slice())
+            .collect();
+        assert_eq!(stdout, [&b""[..], b"old\n", b"new\n"]);
     }
 
     #[tokio::test]
