@@ -917,6 +917,10 @@ our prefetch command/key."
             (setq first-positional (cadr rest)))
           (setq positional (+ positional (length (cdr rest)))
                 rest nil))
+         ;; Git takes options only before the key: `config KEY --get' sets it.
+         (first-positional
+          (setq positional (+ positional (length rest))
+                rest nil))
          ((member arg '("--list" "-l" "--get" "--get-all"
                         "--get-regexp" "--get-urlmatch"))
           (setq read-flag t

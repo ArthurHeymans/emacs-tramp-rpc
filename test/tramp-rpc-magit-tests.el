@@ -652,5 +652,12 @@
       (magit-refresh)
       (should (string-match-p "external change" (tramp-rpc-magit-test--expand))))))
 
+(ert-deftest tramp-rpc-magit-test-config-writes-are-not-queries ()
+  "Git reads options only before the configuration key."
+  (should (tramp-rpc-magit--git-config-readonly-p '("--get" "a.b")))
+  (should (tramp-rpc-magit--git-config-readonly-p '("-z" "a.b")))
+  (dolist (args '(("a.b" "--get") ("--global" "a.b" "--list") ("a.b" "c")))
+    (should-not (tramp-rpc-magit--git-config-readonly-p args))))
+
 (provide 'tramp-rpc-magit-tests)
 ;;; tramp-rpc-magit-tests.el ends here
