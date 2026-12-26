@@ -7,6 +7,7 @@
 //! registry and helpers shared by both: process-group signalling, signal name
 //! parsing, and the connection-teardown cleanup pass.
 
+mod persist;
 mod pipe;
 mod pty;
 mod push;
@@ -14,13 +15,21 @@ mod termination;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use persist::PERSIST_PROCESSES;
+pub use persist::{
+    ack, activate_reattached, has_live_processes, has_state, idle_state_changed, reattach,
+    run_sender,
+};
 #[cfg(test)]
 pub(crate) use pipe::start;
 pub(crate) use pipe::{ChildError, ChildSpec, run_child, start_outcome};
 pub use pipe::{close_stdin, kill, run, signal_pid, write};
 pub(crate) use pty::start_pty_outcome;
 pub use pty::{close_pty, kill_pty, resize_pty, write_pty};
-pub use push::{init_notification_writer, start_output_push};
+pub use push::{
+    attach_notification_writer, detach_notification_writer, init_notification_writer,
+    start_output_push,
+};
 
 use crate::protocol::RpcError;
 use nix::sys::signal::Signal;
@@ -61,6 +70,19 @@ struct PipeBackend {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     stdout: Arc<Mutex<Option<ChildStdout>>>,
     stderr: Arc<Mutex<Option<ChildStderr>>>,
+    /// Client-supplied write sequence progress on `stdin`, used to resume an
+    /// in-flight `process.write` replayed after a reconnect.
+    write_progress: Arc<StdMutex<WriteProgress>>,
+}
+
+/// Progress of sequenced `process.write` requests on one pipe's stdin.
+#[derive(Default)]
+struct WriteProgress {
+    /// Highest sequence number written completely.
+    last_seq: u64,
+    /// Sequence number and bytes written of a write that was cancelled part
+    /// way, for example while blocked on a full pipe when the transport died.
+    partial: Option<(u64, usize)>,
 }
 
 struct PtyBackend {
@@ -233,10 +255,22 @@ struct ProcessRegistry {
     processes: StdMutex<HashMap<u32, ManagedProcess>>,
 }
 
+/// A per-server starting PID, so that a client holding a PID of a daemon
+/// that died cannot take a process of its successor for its own.
+fn first_pid() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let mixed = (std::process::id() ^ nanos).wrapping_mul(0x9E37_79B9);
+    // Leave room below u32::MAX for the PIDs handed out afterwards.
+    1 + mixed % (u32::MAX / 2)
+}
+
 impl ProcessRegistry {
     fn new() -> Self {
         Self {
-            next_pid: AtomicU32::new(1),
+            next_pid: AtomicU32::new(first_pid()),
             processes: StdMutex::new(HashMap::new()),
         }
     }
@@ -574,14 +608,23 @@ fn dup_cloexec<Fd: AsFd>(fd: Fd) -> Result<OwnedFd, std::io::Error> {
 }
 
 /// Stop and reap managed children after the transport is gone.
+///
+/// A persistent server keeps pipe processes and their output pushes running
+/// for the next client; only PTYs end with the connection.
 pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
+    let persist = persist::enabled();
     // The notification transport is already gone.  Stop output consumers before
     // terminating children so no detached task retains stream or descriptor state.
     let pushes: Vec<OutputPush> = {
         let mut processes = registry().lock();
         processes
             .values_mut()
-            .filter_map(ManagedProcess::begin_teardown)
+            .filter_map(|managed| {
+                if persist && managed.is_pipe() {
+                    return None;
+                }
+                managed.begin_teardown()
+            })
             .collect()
     };
     futures::future::join_all(pushes.into_iter().map(stop_output_push)).await;
@@ -592,7 +635,9 @@ pub async fn cleanup_managed_processes() -> Result<(), RpcError> {
         let mut ptys = Vec::new();
         for (&pid, managed) in processes.iter() {
             if managed.is_pipe() {
-                pipes.push(pid);
+                if !persist {
+                    pipes.push(pid);
+                }
             } else {
                 ptys.push(pid);
             }

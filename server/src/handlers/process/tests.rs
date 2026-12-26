@@ -763,6 +763,115 @@ async fn collect_pipe_output(pid: u32, max_bytes: usize) -> (Vec<u8>, Vec<u8>, i
     panic!("process {pid} did not reach EOF");
 }
 
+fn sequenced_write_params(pid: u32, data: &[u8], seq: u64) -> Value {
+    Value::Map(vec![
+        (Value::String("pid".into()), Value::Integer(pid.into())),
+        (Value::String("data".into()), Value::Binary(data.to_vec())),
+        (Value::String("seq".into()), Value::Integer(seq.into())),
+    ])
+}
+
+#[tokio::test]
+async fn replayed_write_cancelled_on_a_full_pipe_is_written_once() {
+    let _test_lock = test_process_map_lock().await;
+    let pid = start_pipe_process("sleep 1; wc -c").await;
+    let data = vec![b'x'; 200_000];
+
+    // The transport ends while the child is not reading: the write is
+    // cancelled after the pipe accepted only part of it.
+    let blocked = tokio::spawn(write(sequenced_write_params(pid, &data, 1)));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !blocked.is_finished(),
+        "write should block on the full pipe"
+    );
+    blocked.abort();
+    let _ = blocked.await;
+
+    write(sequenced_write_params(pid, &data, 1))
+        .await
+        .expect("replayed write");
+    write(sequenced_write_params(pid, &data, 1))
+        .await
+        .expect("completed write is acknowledged again");
+    close_stdin(Value::Map(vec![(
+        Value::String("pid".into()),
+        Value::Integer(pid.into()),
+    )]))
+    .await
+    .expect("close stdin");
+
+    let (stdout, _stderr, exit_code) = collect_pipe_output(pid, 4096).await;
+    assert_eq!(exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "200000");
+}
+
+#[tokio::test]
+async fn write_ahead_of_an_interrupted_one_is_refused() {
+    let _test_lock = test_process_map_lock().await;
+    let pid = start_pipe_process("sleep 1; wc -c").await;
+    let data = vec![b'x'; 200_000];
+    let blocked = tokio::spawn(write(sequenced_write_params(pid, &data, 1)));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !blocked.is_finished(),
+        "write should block on the full pipe"
+    );
+    blocked.abort();
+    let _ = blocked.await;
+
+    let error = write(sequenced_write_params(pid, b"later", 2))
+        .await
+        .expect_err("a later write must wait for the interrupted one");
+    assert_eq!(
+        error.data,
+        Some(Value::Map(vec![(
+            Value::String("process_error".into()),
+            Value::String("write_out_of_order".into()),
+        )]))
+    );
+    write(sequenced_write_params(pid, &data, 1))
+        .await
+        .expect("replayed write");
+    write(sequenced_write_params(pid, b"later", 2))
+        .await
+        .expect("later write");
+    close_stdin(Value::Map(vec![(
+        Value::String("pid".into()),
+        Value::Integer(pid.into()),
+    )]))
+    .await
+    .expect("close stdin");
+    let (stdout, _stderr, exit_code) = collect_pipe_output(pid, 4096).await;
+    assert_eq!(exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "200005");
+}
+
+#[tokio::test]
+async fn replayed_close_stdin_and_earlier_writes_are_no_ops() {
+    let _test_lock = test_process_map_lock().await;
+    let pid = start_pipe_process("wc -c").await;
+    write(sequenced_write_params(pid, b"abc", 1))
+        .await
+        .expect("write");
+    let close = |seq: u64| {
+        close_stdin(Value::Map(vec![
+            (Value::String("pid".into()), Value::Integer(pid.into())),
+            (Value::String("seq".into()), Value::Integer(seq.into())),
+        ]))
+    };
+    close(2).await.expect("close stdin");
+    // A reconnect replays the last write and the EOF.
+    write(sequenced_write_params(pid, b"abc", 1))
+        .await
+        .expect("replayed write is acknowledged");
+    close(2).await.expect("replayed close is acknowledged");
+
+    let (stdout, _stderr, exit_code) = collect_pipe_output(pid, 4096).await;
+    assert_eq!(exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), "3");
+}
+
 #[tokio::test]
 async fn write_closed_stdin_is_process_error() {
     let _test_lock = test_process_map_lock().await;
