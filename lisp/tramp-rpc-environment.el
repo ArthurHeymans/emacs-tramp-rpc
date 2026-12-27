@@ -65,6 +65,33 @@ treated like `tramp-own-remote-path'."
   :group 'tramp-rpc)
 (make-obsolete-variable 'tramp-rpc-remote-path 'tramp-remote-path "0.2.0")
 
+(defcustom tramp-rpc-own-remote-path-from-server nil
+  "Whether `tramp-own-remote-path' uses the RPC server's inherited PATH.
+When non-nil, `tramp-own-remote-path' expands to the PATH the server
+process received from the remote shell over SSH, which comes for free
+with the connection.  When nil, or when the server does not report its
+PATH, run the remote login shell to read PATH instead.  Leave this nil
+if PATH entries are only added by login-shell files such as
+~/.bash_profile, which a non-login SSH session does not read.
+Shell commands run via `shell-file-name' always append the login-shell
+PATH, fetched the first time such a command runs."
+  :type 'boolean
+  :group 'tramp-rpc)
+
+(defun tramp-rpc--server-exec-path (vec)
+  "Return the remote PATH inherited by VEC's RPC server, or nil.
+Returns nil when `tramp-rpc-own-remote-path-from-server' is nil or when
+`system.info' did not report a non-empty PATH."
+  (when-let* ((tramp-rpc-own-remote-path-from-server)
+              (info (condition-case nil
+                        (tramp-rpc--system-info vec)
+                      (error nil)))
+              (path (and (listp info)
+                         (tramp-rpc--decode-string (alist-get 'path info))))
+              ((stringp path))
+              ((not (string-empty-p path))))
+    (split-string path ":" t)))
+
 ;; ============================================================================
 ;; Direnv environment caching for process execution
 ;; ============================================================================
@@ -502,19 +529,22 @@ succeeds."
          ((memq entry '(tramp-own-remote-path tramp-rpc-own-remote-path))
           (unless own-path-fetched
             (setq own-path-fetched t)
-            (let ((cached (and environment
-                               (tramp-rpc-environment-login-path environment))))
-              (if cached
-                  (setq own-path (cdr cached))
-                (condition-case nil
-                    (progn
-                      (setq own-path (or (tramp-rpc--fetch-remote-exec-path vec) '()))
-                      (when environment
-                        (setf (tramp-rpc-environment-login-path environment)
-                              (cons t own-path))))
-                  (error
-                   (setq complete nil
-                         own-path '()))))))
+            (let ((server-path (tramp-rpc--server-exec-path vec)))
+              (if server-path
+                  (setq own-path server-path)
+                (let ((cached (and environment
+                                   (tramp-rpc-environment-login-path environment))))
+                  (if cached
+                      (setq own-path (cdr cached))
+                    (condition-case nil
+                        (progn
+                          (setq own-path (or (tramp-rpc--fetch-remote-exec-path vec) '()))
+                          (when environment
+                            (setf (tramp-rpc-environment-login-path environment)
+                                  (cons t own-path))))
+                      (error
+                       (setq complete nil
+                             own-path '()))))))))
           (add-entries own-path))
          ((stringp entry)
           (add-entries (list entry)))

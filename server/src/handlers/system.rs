@@ -44,6 +44,7 @@ pub(super) async fn system_info() -> HandlerResult {
         "home" => env::var("HOME").ok().into_value(),
         "user" => env::var("USER").ok().into_value(),
         "shell" => shell.into_value(),
+        "path" => env::var("PATH").ok().into_value(),
         "default_path" => default_path.into_value(),
         "signals" => signal_table_value(),
         "acl_available" => Value::Boolean(acl_available),

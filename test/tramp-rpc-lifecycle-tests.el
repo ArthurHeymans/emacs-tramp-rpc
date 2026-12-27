@@ -367,8 +367,9 @@
         (cl-letf (((symbol-function 'tramp-rpc--call)
                    (lambda (_vec method params &optional connection)
                      (setq captured (list method params connection))))
+                  ((symbol-function 'tramp-rpc--persist-resume) #'ignore)
                   ((symbol-function 'tramp-rpc--kill-remote-process)
-                   (lambda (_vec pid signal &optional connection)
+                   (lambda (_vec pid signal &optional connection _reason)
                      (setq captured (list "process.kill"
                                           `((pid . ,pid) (signal . ,signal))
                                           connection)))))

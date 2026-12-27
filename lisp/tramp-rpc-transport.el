@@ -48,6 +48,7 @@
 (declare-function tramp-rpc--sudo-file-name-p "tramp-rpc")
 (declare-function tramp-rpc-deploy-plan "tramp-rpc-deploy" (vec &optional explicit force))
 (declare-function tramp-rpc-protocol-batch-params "tramp-rpc-protocol" (requests))
+(declare-function tramp-rpc--persist-pinned-binary "tramp-rpc-process" (vec))
 
 ;; ============================================================================
 ;; Hooks into higher layers
@@ -79,6 +80,11 @@ No RPC can be sent any more; functions remove local state tied to PROCESS.")
   "Functions called with PROCESS, METHOD and PARAMS for server notifications.
 METHOD is the notification name, for example \"fs.events\", and PARAMS its
 decoded parameters.  Notifications nobody handles are discarded.")
+
+(defvar tramp-rpc-connection-established-functions nil
+  "Functions called with VEC and CONNECTION once a new transport is ready.
+CONNECTION has passed its system.info handshake and accepts RPCs.  Errors
+are logged and do not fail the connection.")
 
 (defvar tramp-rpc-controlmaster-shared-functions nil
   "Predicates called with (SOCKET-PATH) when checking ControlMaster sharing.
@@ -175,27 +181,232 @@ Note: The following options are always passed by default:
   - `tramp-rpc--default-ssh-options' (StrictHostKeyChecking and keepalives)
 
 SSH uses the first value given for an option, so these options override
-`tramp-rpc--default-ssh-options' (such as StrictHostKeyChecking and
-ServerAliveInterval)."
+`tramp-rpc--default-ssh-options' (such as StrictHostKeyChecking,
+ServerAliveInterval, and ConnectTimeout)."
   :type '(repeat string)
   :group 'tramp-rpc)
 
 (defconst tramp-rpc--default-ssh-options
   '("StrictHostKeyChecking=accept-new"
     "ServerAliveInterval=30"
-    "ServerAliveCountMax=3")
+    "ServerAliveCountMax=3"
+    "ConnectTimeout=10")
   "SSH options passed after `tramp-rpc-ssh-options'.
 OpenSSH uses the first value specified for any option, so placing these
 defaults after `tramp-rpc-ssh-options' allows user overrides (such as
 \"StrictHostKeyChecking=no\" or \"ServerAliveInterval=0\") to take effect.
 Server-pushed process notifications generate no traffic while remote
 processes are idle, so keepalives stop firewalls and NAT routers from
-silently discarding the connection, and detect a dead connection.")
+silently discarding the connection, and detect a dead connection.
+ConnectTimeout bounds the TCP connect and the SSH handshake: right after
+a network change, packets to the host can vanish without an error, and
+an unbounded connection attempt would block Emacs until it is quit.")
 
 (defun tramp-rpc--ssh-option-args ()
   "Return the -o arguments for user and default SSH options."
   (mapcan (lambda (opt) (list "-o" opt))
           (append tramp-rpc-ssh-options tramp-rpc--default-ssh-options)))
+
+(defcustom tramp-rpc-persist-processes nil
+  "When non-nil, remote pipe processes survive a lost connection.
+The server then runs as a daemon on the remote host.  When the SSH session
+dies unexpectedly (sleep, network change), pipe processes keep running and
+their output is buffered remotely.  On the next connection to the host the
+local process objects are reattached and the missed output is delivered.
+
+PTY processes and explicit disconnects (`tramp-cleanup-connection') still
+terminate remote processes.  Exiting Emacs shuts the daemons down.
+
+Takes effect for new connections."
+  :type 'boolean
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-persist-idle-timeout (* 7 24 3600)
+  "Seconds a remote daemon with running processes waits for Emacs.
+After this long without a connection the daemon terminates its processes
+and exits.  A daemon without processes exits after ten minutes."
+  :type 'integer
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-persist-reconnect-delays '(5 15 30 60)
+  "Delays in seconds between automatic reconnection attempts.
+After a connection with suspended processes is lost, tramp-rpc probes the
+host in the background and reconnects once it answers.  The last delay
+repeats.  Hosts that need a password are not reconnected automatically;
+any access to the host or to a suspended process reconnects them."
+  :type '(repeat number)
+  :group 'tramp-rpc)
+
+(defcustom tramp-rpc-persist-session-directory
+  (locate-user-emacs-file "tramp-rpc-sessions/")
+  "Directory recording which Emacs uses which daemon session ID.
+Each file is named after a session ID and holds the PID and host of the
+Emacs that uses it.  A new Emacs takes over the ID of an Emacs that is no
+longer running, so on the next connection to a host it reaches the daemons
+the previous Emacs left behind: their unreachable processes are terminated,
+and daemons of an older server build are shut down."
+  :type 'directory
+  :group 'tramp-rpc)
+
+(defvar tramp-rpc--session-uuid nil
+  "Identifier of this Emacs session, or nil until first needed.
+Each Emacs session talks to its own remote daemons.  See
+`tramp-rpc-persist-session-directory'.")
+
+(defvar tramp-rpc--local-host-id nil
+  "Cached stable identifier for this local machine, or nil until first needed.")
+
+(defun tramp-rpc--read-trimmed-file (file)
+  "Return the trimmed contents of FILE, or nil if unreadable or empty."
+  (condition-case nil
+      (when (file-readable-p file)
+        (let ((text (string-trim
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string)))))
+          (and (not (string-empty-p text)) text)))
+    (file-error nil)))
+
+(defun tramp-rpc--compute-local-host-id ()
+  "Return a stable, whitespace-free identifier for this local machine.
+Unlike the function `system-name', this does not change on macOS when DHCP
+or VPN changes the hostname.  Falls back to the function `system-name'."
+  (let* ((default-directory (expand-file-name "~/"))
+         (raw
+          (or
+           ;; Linux / systemd / D-Bus machine-id.
+           (tramp-rpc--read-trimmed-file "/etc/machine-id")
+           (tramp-rpc--read-trimmed-file "/var/lib/dbus/machine-id")
+           ;; BSD hostid.
+           (tramp-rpc--read-trimmed-file "/etc/hostid")
+           ;; macOS hardware platform UUID (stable across DHCP/VPN).
+           (when (eq system-type 'darwin)
+             (condition-case nil
+                 (with-temp-buffer
+                   (when (eql 0 (call-process "ioreg" nil t nil
+                                              "-rd1" "-c" "IOPlatformExpertDevice"))
+                     (goto-char (point-min))
+                     (when (re-search-forward "\"IOPlatformUUID\"[[:space:]]*=[[:space:]]*\"\\([^\"]+\\)\"" nil t)
+                       (match-string 1))))
+               (error nil)))
+           (system-name))))
+    (replace-regexp-in-string "[ \t\n\r]+" "_" raw)))
+
+(defun tramp-rpc--local-host-id ()
+  "Return a cached stable identifier for this local machine."
+  (or tramp-rpc--local-host-id
+      (setq tramp-rpc--local-host-id (tramp-rpc--compute-local-host-id))))
+
+(defun tramp-rpc--session-owner-live-p (owner)
+  "Return non-nil when OWNER, a \"PID HOST\" string, may still run.
+An owner on another host cannot be checked and counts as live."
+  (pcase (split-string owner " " t "[ \t\n]+")
+    (`(,pid ,host)
+     (or (not (equal host (tramp-rpc--local-host-id)))
+         (let ((comm (alist-get 'comm (process-attributes (string-to-number pid)))))
+           (and comm (string-match-p "emacs" (downcase comm))))))
+    (_ nil)))
+
+(defun tramp-rpc--create-session-file (file owner)
+  "Create FILE holding OWNER.  Return nil when FILE already exists."
+  (condition-case nil
+      (progn (write-region owner nil file nil 'silent nil 'excl) t)
+    (file-already-exists nil)))
+
+(defun tramp-rpc--take-over-session (file owner)
+  "Make OWNER the owner of session FILE when its owner is gone.
+Return the session ID, or nil when FILE is in use or another Emacs took
+it over first."
+  (when-let* ((previous (condition-case nil
+                            (with-temp-buffer
+                              (insert-file-contents file)
+                              (buffer-string))
+                          (file-missing nil)))
+              ((not (tramp-rpc--session-owner-live-p previous)))
+              (claim (format "%s.%d" file (emacs-pid))))
+    ;; Renaming is atomic: of several Emacsen taking over FILE at once only
+    ;; one moves it away.  Re-read CLAIM after the rename to guard against
+    ;; another Emacs finishing its rename+recreate before our rename ran.
+    (when (condition-case nil
+              (progn (rename-file file claim) t)
+            ((file-missing file-already-exists) nil))
+      (let ((claimed (condition-case nil
+                         (with-temp-buffer
+                           (insert-file-contents claim)
+                           (buffer-string))
+                       (file-missing nil))))
+        (if (equal claimed previous)
+            (progn
+              (delete-file claim)
+              (and (tramp-rpc--create-session-file file owner)
+                   (file-name-nondirectory file)))
+          ;; Another Emacs replaced FILE with a new owner before our rename;
+          ;; restore it if nobody else recreated FILE yet.
+          (condition-case nil
+              (rename-file claim file)
+            ((file-missing file-already-exists)
+             (ignore-errors (delete-file claim))))
+          nil)))))
+
+(defun tramp-rpc--claim-session-uuid ()
+  "Return a session ID for this Emacs, reusing one of an exited Emacs."
+  ;; The first claim usually happens while connecting from a remote buffer;
+  ;; `process-attributes' would then ask that host about a local PID.
+  (let ((default-directory (expand-file-name "~/"))
+        (dir (file-name-as-directory tramp-rpc-persist-session-directory))
+        (owner (format "%d %s\n" (emacs-pid) (tramp-rpc--local-host-id))))
+    (condition-case err
+        (progn
+          (make-directory dir t)
+          (or (seq-some (lambda (file) (tramp-rpc--take-over-session file owner))
+                        (directory-files dir t "\\`[0-9a-f]\\{12\\}\\'"))
+              (let (uuid)
+                (while (not (tramp-rpc--create-session-file
+                             (expand-file-name
+                              (setq uuid (format "%06x%06x" (random #x1000000)
+                                                 (random #x1000000)))
+                              dir)
+                             owner)))
+                uuid)))
+      (file-error
+       (message "tramp-rpc: cannot record session in %s: %s"
+                dir (error-message-string err))
+       (format "%06x%06x" (random #x1000000) (random #x1000000))))))
+
+(defun tramp-rpc--session-uuid ()
+  "Return the session ID of this Emacs, claiming one on first use."
+  (or tramp-rpc--session-uuid
+      (setq tramp-rpc--session-uuid (tramp-rpc--claim-session-uuid))))
+
+(defun tramp-rpc--short-hash (object)
+  "Return a 6-character hash of OBJECT's printed representation."
+  (substring (secure-hash 'sha256 (prin1-to-string object)) 0 6))
+
+(defun tramp-rpc--persist-session-prefix (vec)
+  "Return the prefix shared by the daemon session IDs of VEC in this Emacs."
+  (format "%s-%s-"
+          (tramp-rpc--session-uuid)
+          (tramp-rpc--short-hash (tramp-rpc--connection-key vec))))
+
+(defun tramp-rpc--persist-session-id (vec binary-path)
+  "Return the daemon session ID for VEC served by BINARY-PATH.
+A different server build or protocol revision gets a different daemon, so
+a redeployed or in-place upgraded binary never talks to a daemon speaking
+an older protocol.  The ID is kept short because it ends up in a Unix
+socket path."
+  (concat (tramp-rpc--persist-session-prefix vec)
+          (tramp-rpc--short-hash (cons binary-path tramp-rpc-protocol-revision))))
+
+(defun tramp-rpc--persist-server-args (vec binary-path)
+  "Return extra server arguments for VEC's BINARY-PATH, or nil."
+  (when tramp-rpc-persist-processes
+    (list "--connect" (tramp-rpc--persist-session-id vec binary-path)
+          "--idle-timeout"
+          (number-to-string (max 1 (truncate tramp-rpc-persist-idle-timeout))))))
+
+(defun tramp-rpc--persistent-transport-p (process)
+  "Return non-nil when transport PROCESS talks to a persistent daemon."
+  (and (processp process) (process-get process :tramp-rpc-persistent)))
 
 (defcustom tramp-rpc-ssh-args nil
   "Raw SSH arguments to pass when connecting.
@@ -232,6 +443,51 @@ or hidden TRAMP ad-hoc proxy hops).")
 (defvar tramp-rpc--connection-lifecycle-mutexes (make-hash-table :test 'equal)
   "Mutexes serializing connection replacement and ControlMaster teardown.")
 
+(defconst tramp-rpc--daemon-shutdown-timeout 3
+  "Seconds to wait for a daemon to acknowledge `daemon.shutdown'.")
+
+(defun tramp-rpc--shutdown-daemon (vec connection)
+  "Ask the daemon behind CONNECTION for VEC to stop its processes and exit."
+  (let ((tramp-rpc-call-timeout tramp-rpc--daemon-shutdown-timeout))
+    (condition-case err
+        (tramp-rpc--call vec "daemon.shutdown" nil connection)
+      ((error quit)
+       (tramp-rpc--debug "daemon.shutdown failed for %s: %S"
+                         (tramp-file-name-host vec) err)))))
+
+(defun tramp-rpc--shutdown-all-daemons ()
+  "Shut down the daemons of all live persistent connections.
+Run from `kill-emacs-hook': once Emacs exits nothing can reattach to the
+remote processes, so they must not run until the idle timeout."
+  (let (live)
+    (maphash (lambda (_key conn)
+               (let ((process (tramp-rpc-connection-process conn)))
+                 (when (and (process-live-p process)
+                            (tramp-rpc--persistent-transport-p process))
+                   (push conn live))))
+             tramp-rpc--connections)
+    ;; Send all shutdown requests asynchronously first, then wait up to one
+    ;; shared timeout window so N half-dead hosts do not block for 3*N seconds.
+    (when live
+      (let ((pending (length live))
+            (deadline (+ (float-time) tramp-rpc--daemon-shutdown-timeout)))
+        (dolist (conn live)
+          (condition-case err
+              (tramp-rpc--call-async
+               (tramp-rpc-connection-vec conn) "daemon.shutdown" nil
+               (lambda (_resp) (cl-decf pending))
+               conn)
+            ((error quit)
+             (cl-decf pending)
+             (tramp-rpc--debug "daemon.shutdown failed for %s: %S"
+                               (tramp-file-name-host
+                                (tramp-rpc-connection-vec conn))
+                               err))))
+        (while (and (> pending 0) (< (float-time) deadline))
+          (accept-process-output nil 0.05))))))
+
+(add-hook 'kill-emacs-hook #'tramp-rpc--shutdown-all-daemons)
+
 ;; `tramp-rpc--managed-processes' is defined in tramp-rpc-process.el (loaded
 ;; via require below).  Per-request state (pending IDs, buffered responses,
 ;; async callbacks) lives on each `tramp-rpc-connection' generation; see
@@ -249,9 +505,12 @@ is still its process's current timer.")
   "Generic TRAMP properties populated by tramp-rpc that depend on the route.
 Home-directory properties named ~USER are route-sensitive as well.")
 
+(defconst tramp-rpc--system-info-property "tramp-rpc-system-info"
+  "TRAMP connection property storing the cached system.info response.")
+
 (defconst tramp-rpc--owned-route-connection-properties
-  '("rpc-signal-strings"
-    " rpc-acl-enabled" " rpc-selinux-enabled" "tramp-rpc-system-info")
+  `("rpc-signal-strings"
+    " rpc-acl-enabled" " rpc-selinux-enabled" ,tramp-rpc--system-info-property)
   "Project-specific route-aware TRAMP connection properties.")
 
 (defvar tramp-rpc--route-property-access nil
@@ -333,16 +592,22 @@ ARGS contains the remaining arguments of the advised TRAMP property function."
     (tramp-flush-connection-property
      vec (tramp-rpc--route-property-name vec property))))
 
-(defun tramp-rpc--flush-owned-route-connection-properties (vec)
-  "Flush VEC's owned route properties and invalidate pending metadata probes."
+(defun tramp-rpc--flush-owned-route-connection-properties (vec &optional keep-host-identity)
+  "Flush VEC's owned route properties and invalidate pending metadata probes.
+With KEEP-HOST-IDENTITY, keep system.info and the properties it seeds so
+`expand-file-name' on ~ paths keeps working while the transport is replaced."
   (when-let* ((connection (tramp-rpc--get-connection vec)))
     (cl-incf (tramp-rpc-connection-metadata-epoch connection))
-    (setf (tramp-rpc-connection-system-info connection) nil))
-  (dolist (property (append tramp-rpc--owned-route-connection-properties
-                            tramp-rpc--generic-route-connection-properties
-                            (when-let* ((user (tramp-file-name-user vec)))
-                              (unless (string-empty-p user)
-                                (list (concat "~" user))))))
+    (unless keep-host-identity
+      (setf (tramp-rpc-connection-system-info connection) nil)))
+  (dolist (property (if keep-host-identity
+                        (remove "tramp-rpc-system-info"
+                                tramp-rpc--owned-route-connection-properties)
+                      (append tramp-rpc--owned-route-connection-properties
+                              tramp-rpc--generic-route-connection-properties
+                              (when-let* ((user (tramp-file-name-user vec)))
+                                (unless (string-empty-p user)
+                                  (list (concat "~" user)))))))
     (tramp-rpc--flush-route-connection-property vec property)))
 
 (defun tramp-rpc--process-directory (localname)
@@ -422,15 +687,17 @@ STDERR-PROCESS is the exact pipe process feeding STDERR-BUFFER, or nil."
     (tramp-rpc--attach-connection connection)
     (puthash key connection tramp-rpc--connections)))
 
-(defun tramp-rpc--remove-connection (vec &optional process)
+(defun tramp-rpc--remove-connection (vec &optional process keep-host-identity)
   "Remove VEC's connection, optionally only when PROCESS is current.
-Generation-local environment state leaves with its connection object."
+Generation-local environment state leaves with its connection object.
+With KEEP-HOST-IDENTITY, system.info and what it seeds stay cached while
+the transport is replaced."
   (let* ((key (tramp-rpc--connection-key vec))
          (current (gethash key tramp-rpc--connections)))
     (when (and current
                (or (null process) (eq process (tramp-rpc-connection-process current))))
       (remhash key tramp-rpc--connections)
-      (tramp-rpc--flush-owned-route-connection-properties vec))))
+      (tramp-rpc--flush-owned-route-connection-properties vec keep-host-identity))))
 
 (defun tramp-rpc--connection-error-response (vec event)
   "Return an RPC error response for a transport failure on VEC.
@@ -471,14 +738,29 @@ a quit.  Only an ambiguously framed write retires the generation; see
   "Write request frame BYTES to generation CONN for VEC.
 EVENT describes the interrupted operation for transport diagnostics.
 A user quit inside the write leaves frame delivery ambiguous, so the
-generation is retired.  Quits before or after a complete write keep the
-transport usable and must not disconnect its other users."
-  (condition-case interrupted
-      (process-send-string (tramp-rpc-connection-process conn) bytes)
-    (quit
-     (tramp-rpc--invalidate-interrupted-connection
-      (tramp-rpc-connection-process conn) vec event)
-     (signal (car interrupted) (cdr interrupted)))))
+generation is retired.  So does a throw out of the write, such as from
+`while-no-input' or `with-timeout': otherwise the caller's request is
+neither answered nor failed.  Quits before or after a complete write keep
+the transport usable and must not disconnect its other users."
+  ;; Only a throw leaves both flags unset.  A quit deferred until after a
+  ;; complete write is caught by the outer handler and keeps the transport.
+  (let (finished signaled)
+    (unwind-protect
+        (condition-case outer
+            (progn
+              (condition-case interrupted
+                  (process-send-string (tramp-rpc-connection-process conn) bytes)
+                (quit
+                 (tramp-rpc--invalidate-interrupted-connection
+                  (tramp-rpc-connection-process conn) vec event)
+                 (signal (car interrupted) (cdr interrupted))))
+              (setq finished t))
+          (t
+           (setq signaled t)
+           (signal (car outer) (cdr outer))))
+      (unless (or finished signaled)
+        (tramp-rpc--invalidate-interrupted-connection
+         (tramp-rpc-connection-process conn) vec event)))))
 
 (defun tramp-rpc--claim-connection-generation (process vec event reason)
   "Claim PROCESS as a dead generation and detach it from VEC's connection table.
@@ -504,7 +786,9 @@ REASON describes why the process ended."
         ;; final kill RPCs.
         (when current-p
           (tramp-rpc--run-connection-invalidators vec)
-          (tramp-rpc--remove-connection vec process))
+          (tramp-rpc--remove-connection
+           vec process
+           (memq reason '(:transport-death :timeout :protocol-error))))
         conn))))
 
 (defun tramp-rpc--kill-stderr-buffer (stderr-buffer &optional stderr-process)
@@ -544,7 +828,11 @@ instead of invoking the callbacks.  EVENT is the process event string."
           (run-hook-with-args 'tramp-rpc-transport-terminate-functions
                               vec process conn)
         ((error quit)
-         (tramp-rpc--debug "transport terminate hook failed: %S" hook-error))))
+         (tramp-rpc--debug "transport terminate hook failed: %S" hook-error)))
+      ;; An explicit disconnect ends every remote process anyway; let the
+      ;; daemon exit now instead of after its idle timeout.
+      (when (tramp-rpc--persistent-transport-p process)
+        (tramp-rpc--shutdown-daemon vec conn)))
     (setf (tramp-rpc-connection-transport-cleaned conn) t
           (tramp-rpc-connection-transport-dead conn) t)
     ;; Wake synchronous callers still awaiting replies after remote cleanup.
@@ -725,6 +1013,17 @@ Creates the directory from `tramp-rpc-controlmaster-path' if needed."
   "Dynamically bound socket path during ControlMaster establishment.
 Used by `tramp-rpc--action-controlmaster-established'.")
 
+(defconst tramp-rpc--controlmaster-idle-timeout 60
+  "Seconds a ControlMaster attempt may go without output or progress.")
+
+(defvar tramp-rpc--controlmaster-deadline nil
+  "Time at which the current ControlMaster attempt is abandoned.
+Pushed back whenever ssh prints something, so time spent answering a
+password or host-key prompt does not count.")
+
+(defvar tramp-rpc--controlmaster-output-size nil
+  "Size of the ControlMaster process buffer when it was last checked.")
+
 (defvar tramp-rpc--controlmaster-socket-grace-retries 50
   "Number of checks for a late ControlMaster socket after ssh exits.")
 
@@ -739,10 +1038,23 @@ PROC is the process being handled.
 With ControlPersist, the ssh parent exits as soon as it forks the
 persistent master into the background, and the socket can become visible a
 few milliseconds after that exit.  Give a dead process a short grace period
-for the socket to appear before declaring the attempt dead."
+for the socket to appear before declaring the attempt dead.
+
+`tramp-process-actions' polls without a timeout, so Emacs never runs
+timers inside it and its own TIMEOUT argument cannot fire.  This action
+runs on every pass of that loop; it enforces the deadline itself and waits
+briefly for output, without running timers, instead of spinning."
+  (let ((size (buffer-size (process-buffer proc))))
+    (unless (eql size tramp-rpc--controlmaster-output-size)
+      (setq tramp-rpc--controlmaster-output-size size
+            tramp-rpc--controlmaster-deadline
+            (+ (float-time) tramp-rpc--controlmaster-idle-timeout))))
   (cond
    ((file-exists-p tramp-rpc--controlmaster-socket-path)
     (throw 'tramp-action 'ok))
+   ((and (process-live-p proc)
+         (> (float-time) tramp-rpc--controlmaster-deadline))
+    (throw 'tramp-action 'timeout))
    ((not (process-live-p proc))
     (while (tramp-accept-process-output proc))
     (dotimes (_ tramp-rpc--controlmaster-socket-grace-retries)
@@ -752,6 +1064,7 @@ for the socket to appear before declaring the attempt dead."
     (throw 'tramp-action 'process-died))
    (t
     (unless (with-local-quit
+              ;; An integer JUST-THIS-ONE keeps timers from running mid-connection.
               (accept-process-output proc 0.05 nil 1)
               t)
       (keyboard-quit))
@@ -963,8 +1276,10 @@ Use the explicit SSH user when present; otherwise, consult the SSH
 configuration."
   (or (tramp-rpc--ssh-detail-user vec) (tramp-rpc--ssh-config-user vec)))
 
-(defun tramp-rpc--controlmaster-active-p (vec)
-  "Return non-nil if a ControlMaster connection is active for VEC."
+(defun tramp-rpc--controlmaster-check (vec &optional destination)
+  "Run `ssh -O check' on VEC's ControlMaster socket and return its exit code.
+Return nil when the socket does not exist.  DESTINATION is as for
+`call-process'."
   (let* ((route (tramp-rpc--analyze-route vec))
          (socket-path (tramp-rpc--controlmaster-socket-path vec))
          (host (tramp-rpc-route-host route))
@@ -972,13 +1287,24 @@ configuration."
          (port (tramp-rpc-route-ssh-port route))
          (proxyjump (tramp-rpc-route-proxyjump route)))
     (and (file-exists-p socket-path)
-         ;; Check if the socket is actually usable via ssh -O check
-         (zerop (apply #'call-process "ssh" nil nil nil
-                       (append
-                        (tramp-rpc--ssh-identity-args user port proxyjump)
-                        (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
-                              "-O" "check"
-                              host)))))))
+         (apply #'call-process "ssh" nil destination nil
+                (append
+                 (tramp-rpc--ssh-identity-args user port proxyjump)
+                 (list "-o" (tramp-rpc--ssh-controlpath-option socket-path)
+                       "-O" "check"
+                       host))))))
+
+(defun tramp-rpc--controlmaster-active-p (vec)
+  "Return non-nil if a ControlMaster connection is active for VEC."
+  (eql (tramp-rpc--controlmaster-check vec) 0))
+
+(defun tramp-rpc--controlmaster-master-pid (vec)
+  "Return the PID of the ControlMaster answering on VEC's socket, or nil."
+  (with-temp-buffer
+    (and (eql (tramp-rpc--controlmaster-check vec t) 0)
+         (progn (goto-char (point-min))
+                (re-search-forward "(pid=\\([0-9]+\\))" nil t))
+         (string-to-number (match-string 1)))))
 
 (cl-defun tramp-rpc--establish-controlmaster (vec)
   "Establish a ControlMaster connection for VEC.
@@ -1053,7 +1379,9 @@ Returns non-nil on success."
             ;; Use upstream tramp-process-actions for password/host-key
             ;; handling.  The custom action checks for the ControlMaster
             ;; socket appearing.
-            (let ((tramp-rpc--controlmaster-socket-path socket-path))
+            (let ((tramp-rpc--controlmaster-socket-path socket-path)
+                  (tramp-rpc--controlmaster-output-size nil)
+                  (tramp-rpc--controlmaster-deadline nil))
               (tramp-process-actions process vec nil
                                      tramp-rpc--controlmaster-actions 60))
             ;; Record the socket's inode alongside the process so cleanup can
@@ -1097,20 +1425,22 @@ such as `tramp-rpc-sudo-password-required', `tramp-rpc-sudo-auth-rejected',
          ;; long-lived backend connection, then run process operations inside
          ;; that connection.
          (remote-cmd
-          (if sudo
-              (append
-               (list "sudo")
-               ;; Do not use an empty sudo prompt here.  OpenSSH builds the
-               ;; remote command from argv and drops the empty argument,
-               ;; making sudo parse "-u" as the prompt string instead of the
-               ;; user option.
-               (if sudo-password
-                   '("-k" "-S" "-p" "Password:")
-                 '("-n"))
-               ;; Match TRAMP's sudo method: run with the target user's home
-               ;; environment rather than preserving the SSH user's HOME.
-               (list "-u" (tramp-file-name-user vec) "-H" binary-path))
-            (list binary-path)))
+          (append
+           (if sudo
+               (append
+                (list "sudo")
+                ;; Do not use an empty sudo prompt here.  OpenSSH builds the
+                ;; remote command from argv and drops the empty argument,
+                ;; making sudo parse "-u" as the prompt string instead of the
+                ;; user option.
+                (if sudo-password
+                    '("-k" "-S" "-p" "Password:")
+                  '("-n"))
+                ;; Match TRAMP's sudo method: run with the target user's home
+                ;; environment rather than preserving the SSH user's HOME.
+                (list "-u" (tramp-file-name-user vec) "-H" binary-path))
+             (list binary-path))
+           (tramp-rpc--persist-server-args vec binary-path)))
          ;; Build SSH command to run the RPC server.  Only use BatchMode=yes
          ;; when ControlMaster handles auth; without it, BatchMode=yes
          ;; prevents password prompts.
@@ -1171,6 +1501,9 @@ such as `tramp-rpc-sudo-password-required', `tramp-rpc-sudo-auth-rejected',
            :noquery t
            :stderr stderr-buffer
            :filter #'tramp-rpc--connection-filter))
+    (when tramp-rpc-persist-processes
+      (process-put process :tramp-rpc-persistent t)
+      (process-put process :tramp-rpc-binary-path binary-path))
     (setq stderr-process (get-buffer-process stderr-buffer))
 
     (condition-case start-error
@@ -1214,6 +1547,14 @@ such as `tramp-rpc-sudo-password-required', `tramp-rpc-sudo-auth-rejected',
           ;; live buffer rather than a retired previous generation's buffer.
           ;; Keep TRAMP's private leading-space connection properties.
           (tramp-set-connection-property vec " process-buffer" buffer)
+
+          (let ((conn (tramp-rpc--get-connection vec)))
+            (condition-case hook-error
+                (run-hook-with-args
+                 'tramp-rpc-connection-established-functions vec conn)
+              (error
+               (tramp-rpc--debug "connection-established hook failed: %S"
+                                 hook-error))))
 
           ;; Set connection-local variables in the connection buffer.
           ;; Every TRAMP backend must call this after establishing the
@@ -1338,6 +1679,142 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
       (tramp-cleanup-connection
        bootstrap-vec 'keep-debug 'keep-password 'keep-processes))))
 
+(defconst tramp-rpc--probe-timeout 120
+  "Seconds before a background reachability probe is abandoned.
+Generous because SSH authentication can fall back through several methods
+when an agent does not answer non-interactive requests.")
+
+(defconst tramp-rpc--probe-foreign-master-grace 2
+  "Seconds a probe may run while another process's master answers.
+Longer means the probe lost a race for the socket to another Emacs.")
+
+(defun tramp-rpc--ssh-probe-command (vec &optional socket-path)
+  "Return an SSH command to test non-interactive login to VEC's host.
+With SOCKET-PATH the command establishes the ControlMaster there, so the
+reconnect that follows reuses it; it exits once the master runs in the
+background, or keeps running as the master when `ControlPersist' is no.
+Without, it runs `true' over a connection of its own."
+  (let* ((sudo-ssh-user (tramp-rpc--detect-sudo-elevation vec))
+         (user (or sudo-ssh-user (tramp-file-name-user vec)))
+         (port (tramp-rpc--port-to-string (tramp-rpc--ssh-detail-port vec)))
+         (proxyjump (tramp-rpc--hops-to-proxyjump vec)))
+    (append (list "ssh" "-n" "-o" "RequestTTY=no")
+            tramp-rpc-ssh-args
+            (tramp-rpc--ssh-identity-args user port proxyjump)
+            ;; Put user-configured SSH options before our defaults because
+            ;; OpenSSH honors the first occurrence of each option.
+            (tramp-rpc--ssh-option-args)
+            (list "-o" "BatchMode=yes"
+                  "-o" "ConnectTimeout=10"
+                  "-o" "StrictHostKeyChecking=accept-new")
+            (if socket-path
+                (list "-o" "ControlMaster=yes"
+                      "-o" (format "ControlPath=%s" socket-path)
+                      "-o" (format "ControlPersist=%s"
+                                   tramp-rpc-controlmaster-persist))
+              (list "-o" "ControlMaster=no" "-o" "ControlPath=none"))
+            (if socket-path
+                (list "-N" (tramp-file-name-host vec))
+              (list (tramp-file-name-host vec) "true")))))
+
+(defun tramp-rpc--start-reachability-probe (vec callback)
+  "Check in the background whether VEC's host accepts a connection.
+Never prompts.  Call CALLBACK with non-nil when the host is reachable.
+With `tramp-rpc-use-controlmaster' a live master proves it at once;
+otherwise the probe establishes one.  Returns the probe process, or nil
+when CALLBACK has already been called."
+  (if (and tramp-rpc-use-controlmaster
+           (tramp-rpc--controlmaster-active-p vec))
+      (progn (funcall callback t) nil)
+    (let* ((socket-path (and tramp-rpc-use-controlmaster
+                             (tramp-rpc--controlmaster-socket-path vec)))
+           done timer poll foreign-since process)
+      (when socket-path
+        (tramp-rpc--ensure-controlmaster-directory)
+        ;; Not active, so stale: OpenSSH refuses to create a master on it.
+        (when (file-exists-p socket-path)
+          (remhash socket-path tramp-rpc--owned-controlmasters)
+          (delete-file socket-path)))
+      (cl-labels ((finish (reachable)
+                    (unless done
+                      (setq done t)
+                      (when timer (cancel-timer timer))
+                      (when poll (cancel-timer poll))
+                      (funcall callback reachable)))
+                  (own-socket (probe)
+                    (let ((attrs (file-attributes socket-path 'integer)))
+                      (puthash socket-path (cons probe (nth 10 attrs))
+                               tramp-rpc--owned-controlmasters))))
+        (setq process
+              (make-process
+               :name (format " *tramp-rpc-probe %s*" (tramp-file-name-host vec))
+               :command (tramp-rpc--ssh-probe-command vec socket-path)
+               :connection-type 'pipe
+               :noquery t
+               :sentinel
+               (lambda (probe _event)
+                 (unless (process-live-p probe)
+                   (let ((reachable (and (eq (process-exit-status probe) 0)
+                                         (or (null socket-path)
+                                             (file-exists-p socket-path)))))
+                     (when (and reachable socket-path (not done))
+                       (own-socket probe))
+                     (finish reachable))))))
+        ;; With `tramp-rpc-controlmaster-persist' "no" the master stays in
+        ;; the foreground and never exits to report success, so detect its
+        ;; socket answering and keep the live probe as the owned master.
+        (when socket-path
+          (setq poll (run-at-time
+                      0.5 0.5
+                      (lambda ()
+                        (when-let* (((not done))
+                                    ((process-live-p process))
+                                    ((file-exists-p socket-path))
+                                    (master (tramp-rpc--controlmaster-master-pid vec)))
+                          (cond
+                           ((eql master (process-id process))
+                            (own-socket process)
+                            (finish t))
+                           ;; A forking master (timed ControlPersist) has its
+                           ;; own PID, and the probe exits at once to report
+                           ;; it.  A probe still running lost a race with
+                           ;; another Emacs's master: use that master without
+                           ;; claiming it.
+                           ((not foreign-since)
+                            (setq foreign-since (float-time)))
+                           ((> (- (float-time) foreign-since)
+                               tramp-rpc--probe-foreign-master-grace)
+                            (finish t)
+                            (delete-process process))))))))
+        (setq timer (run-at-time tramp-rpc--probe-timeout nil
+                                 (lambda ()
+                                   (when (process-live-p process)
+                                     (delete-process process))
+                                   (finish nil))))
+        process))))
+
+(defun tramp-rpc--start-pinned-server-process (vec start)
+  "Reconnect VEC through the server binary its live processes run under.
+After an upgrade the expected binary differs from the one whose daemon
+still runs VEC's processes, and a daemon of the new binary would not know
+them.  Return the connection, or nil when there is no such binary or it
+is gone or incompatible; the caller then starts the expected binary, and
+that daemon terminates the superseded one on reattach.  START is called
+with the binary path to start the server, asking for a sudo password
+when one is needed."
+  (when-let* ((pinned (and tramp-rpc-persist-processes
+                           (tramp-rpc--persist-pinned-binary vec)))
+              ((not (equal pinned (tramp-rpc-deploy-expected-binary-localname)))))
+    (condition-case err
+        (progn
+          (tramp-rpc--cleanup-bootstrap-connection vec)
+          (funcall start pinned))
+      ((tramp-rpc-server-unavailable tramp-rpc-incompatible-server)
+       (tramp-rpc--debug "pinned server %s on %s unusable: %S"
+                         pinned (tramp-file-name-host vec) err)
+       (tramp-rpc--cleanup-failed-connection vec)
+       nil))))
+
 (defun tramp-rpc--connect (vec)
   "Establish an RPC connection to VEC."
   (tramp-rpc--check-msgpack-version)
@@ -1428,11 +1905,12 @@ probe can then interleave with RPC startup and corrupt the protocol stream."
         ;; version bump), SSH exits immediately, we catch the error, deploy
         ;; via scpx, and retry.
         (condition-case nil
-            (progn
-              ;; Remove bootstrap state left by an earlier deployment before the
-              ;; startup probe begins exchanging MessagePack frames.
-              (tramp-rpc--cleanup-bootstrap-connection vec)
-              (start-with-sudo (tramp-rpc-deploy-expected-binary-localname)))
+            (or (tramp-rpc--start-pinned-server-process vec #'start-with-sudo)
+                (progn
+                  ;; Remove bootstrap state left by an earlier deployment before the
+                  ;; startup probe begins exchanging MessagePack frames.
+                  (tramp-rpc--cleanup-bootstrap-connection vec)
+                  (start-with-sudo (tramp-rpc-deploy-expected-binary-localname))))
           (tramp-rpc-server-unavailable
            ;; Binary missing.  Clean up and deploy via bootstrap connection,
            ;; then start using the already-resolved sudo credential if any.
@@ -1965,11 +2443,9 @@ MAX-BYTES limits the number of bytes returned."
 
 (defmacro tramp-rpc--with-suspended-timers-preserving-process-timers (&rest body)
   "Run BODY with external timers suspended, preserving new process timers.
-Reactivation assumes no enclosing `with-tramp-suspended-timers' is still
-in effect when BODY exits, because the restored timers would land in that
-outer binding of `timer-list' and be discarded again.  The RPC wait loops
-satisfy this: they accept output with JUST-THIS-ONE, so no other
-connection's filter, and therefore no nested wait, can run inside BODY."
+Sentinels run inside BODY and can start a nested wait.  Timers it restores
+land in the enclosing wait's `timer-list', so they are also handed to the
+enclosing recorder, which restores them again when that wait ends."
   (declare (indent 0) (debug t))
   (let ((recorded (make-symbol "recorded-process-timers")))
     `(let (,recorded)
@@ -1979,12 +2455,14 @@ connection's filter, and therefore no nested wait, can run inside BODY."
                     (push timer-state ,recorded))))
              (with-tramp-suspended-timers
                ,@body))
-         (dolist (timer-state ,recorded)
+         (dolist (timer-state (nreverse ,recorded))
            (pcase-let ((`(,timer ,current-p) timer-state))
              (when (and (timerp timer)
                         (not (memq timer timer-list))
                         (funcall current-p))
-               (timer-activate timer))))))))
+               (timer-activate timer)
+               (when tramp-rpc--process-timer-recorder
+                 (apply tramp-rpc--process-timer-recorder timer-state)))))))))
 
 (defun tramp-rpc--wait-for-response-ids (conn ids timeout poll-interval label)
   "Wait for IDS from generation CONN and return response state.
@@ -2314,9 +2792,6 @@ This is more efficient when the server has async support."
 ;; system.info
 ;; ============================================================================
 
-(defconst tramp-rpc--system-info-property "tramp-rpc-system-info"
-  "TRAMP connection property storing the cached system.info response.")
-
 (defcustom tramp-rpc-watcher-unavailable-ttl 30
   "TTL cap in seconds for caches when push notifications are unavailable.
 When the server reports `watcher_available' as false, `fs.events'
@@ -2357,7 +2832,7 @@ when supplied, also rejects replies predating a reset on that connection."
         (setf (tramp-rpc-connection-watcher-available conn)
               (or (null cell) (eq (cdr cell) t)))))
     (tramp-rpc--set-route-connection-property
-     vec tramp-rpc--system-info-property info)
+     vec "tramp-rpc-system-info" info)
     ;; Store remote uname so `tramp-check-remote-uname' works.  The server
     ;; returns "linux" or "macos"; map to the kernel names tramp-sh expects.
     (when-let* ((os (alist-get 'os info)))
@@ -2389,7 +2864,7 @@ when supplied, also rejects replies predating a reset on that connection."
   (or (when-let* ((conn (tramp-rpc--get-connection vec)))
         (tramp-rpc-connection-system-info conn))
       (tramp-rpc--get-route-connection-property
-       vec tramp-rpc--system-info-property nil)))
+       vec "tramp-rpc-system-info" nil)))
 
 (defun tramp-rpc--system-info (vec)
   "Return cached system.info for VEC.

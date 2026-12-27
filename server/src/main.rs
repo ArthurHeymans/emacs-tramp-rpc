@@ -12,13 +12,14 @@
 //! can be processed in parallel while waiting on I/O.
 
 mod access;
+mod daemon;
 mod handlers;
 mod output;
 mod protocol;
 mod watcher;
 
 use output::{FrameWriter, encode_framed};
-use protocol::{Method, Request, RequestId, Response, RpcError};
+use protocol::{Method, PostSendAction, Request, RequestId, Response, RpcError};
 use rmpv::Value;
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -120,9 +121,10 @@ struct CleanupBarrier {
     continue_cleanup: tokio::sync::Notify,
 }
 
-/// Shared handle to the stdout writer, used by both response writing
-/// and the watcher's notification sending.
-pub type WriterHandle = Arc<FrameWriter<BufWriter<tokio::io::Stdout>>>;
+/// Shared handle to the output writer, used by both response writing
+/// and the watcher's notification sending.  The inner type is boxed so
+/// that daemon mode can substitute a `UnixStream` write-half for stdout.
+pub type WriterHandle = Arc<FrameWriter<BufWriter<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>>;
 
 async fn read_frames<R>(
     mut stdin: R,
@@ -359,6 +361,11 @@ fn spawn_request<W>(
         let outcome = handlers::dispatch(request).await;
         if write_response(&writer, &outcome.response).await.is_err() {
             writer.close();
+            // A client may close right after asking for shutdown; the request
+            // was received, so honour it even though its reply is lost.
+            if let Some(post_send @ PostSendAction::RequestDaemonShutdown) = outcome.post_send {
+                handlers::run_post_send(post_send).await;
+            }
             return;
         }
         if let Some(post_send) = outcome.post_send {
@@ -371,7 +378,7 @@ fn spawn_request<W>(
     });
 }
 
-async fn run_connection<R, W>(
+pub(crate) async fn run_connection<R, W>(
     reader: R,
     writer: Arc<FrameWriter<W>>,
     #[cfg(test)] cleanup_barrier: Option<Arc<CleanupBarrier>>,
@@ -399,6 +406,16 @@ where
 
     let (sender, mut frames) = mpsc::channel(FRAME_CHANNEL_SIZE);
     let frame_reader = tokio::spawn(read_frames(reader, sender, errors.clone(), MAX_FRAME_SIZE));
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let mut error_writer_guard = AbortOnDrop(Some(error_writer));
+    let mut frame_reader_guard = AbortOnDrop(Some(frame_reader));
 
     let mut tasks: JoinSet<()> = JoinSet::new();
     let admissions = Admissions::default();
@@ -459,7 +476,9 @@ where
     // let such a task hold EOF teardown forever; the second managed-child
     // cleanup below still catches registrations completed before this deadline.
     drain_tasks_for(&mut tasks, EOF_TASK_JOIN_WAIT).await;
-    frame_reader.abort();
+    if let Some(frame_reader) = frame_reader_guard.0.take() {
+        frame_reader.abort();
+    }
     // A request can register a child after the first map snapshot while its
     // task is being joined or aborted.  The second pass closes that race.
     #[cfg(test)]
@@ -474,7 +493,13 @@ where
     }
     let cleanup_result = handlers::cleanup_managed_processes().await;
     drop(errors);
-    let _ = tokio::time::timeout(EOF_TASK_JOIN_WAIT, error_writer).await;
+    if let Some(mut error_writer) = error_writer_guard.0.take()
+        && tokio::time::timeout(EOF_TASK_JOIN_WAIT, &mut error_writer)
+            .await
+            .is_err()
+    {
+        error_writer.abort();
+    }
     cleanup_result?;
     if output_failed {
         Err(RpcError::internal_error("RPC output disconnected"))
@@ -718,16 +743,25 @@ fn main() -> std::process::ExitCode {
 
 async fn run_server() -> std::process::ExitCode {
     raise_open_file_limit();
-    let stdout: WriterHandle = Arc::new(FrameWriter::new(BufWriter::new(tokio::io::stdout())));
+    // NOTE: Do NOT use eprintln! here or anywhere in the server -- SSH forwards
+    // the remote process's stderr over the same pipe to Emacs, where it gets
+    // mixed with the binary msgpack protocol on stdout and corrupts framing.
+    // Only the daemon writes diagnostics, to its own log file.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(exit) = daemon::run_mode(&args).await {
+        return exit;
+    }
+
+    // Normal stdio mode.
+    let stdout: WriterHandle = Arc::new(FrameWriter::new(BufWriter::new(
+        Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    )));
     handlers::process::init_notification_writer(Arc::clone(&stdout));
 
     // Initialize the filesystem watcher for cache invalidation notifications.
     // If this fails (e.g. inotify not available), we continue without watching
     // but record the state so `system.info` reports actual availability
     // instead of just the compiled backend kind.
-    // NOTE: Do NOT use eprintln! here or anywhere in the server -- SSH forwards
-    // the remote process's stderr over the same pipe to Emacs, where it gets
-    // mixed with the binary msgpack protocol on stdout and corrupts framing.
     match watcher::WatchManager::new(Arc::clone(&stdout)) {
         Ok(manager) => watcher::init(manager),
         Err(_) => watcher::set_unavailable(),

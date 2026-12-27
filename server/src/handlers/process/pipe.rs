@@ -27,11 +27,12 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use super::super::HandlerResult;
 #[cfg(test)]
 use super::MAX_PROCESS_READ_BYTES;
+use super::persist;
 use super::push::send_exit_notification;
 use super::{
     Delivery, MANAGED_CHILD_WAIT, ManagedProcess, PipeBackend, ProcessBackend, ProcessGroupGuard,
-    SignalCode, Termination, configure_process_group, is_benign_stdin_error, registry,
-    require_process_group_signal, signal_process, signal_process_group,
+    SignalCode, Termination, WriteProgress, configure_process_group, is_benign_stdin_error,
+    registry, require_process_group_signal, signal_process, signal_process_group,
     wait_for_process_group_exit,
 };
 #[cfg(target_vendor = "apple")]
@@ -249,6 +250,7 @@ impl ChildSpec {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
+        crate::daemon::apply_session_env_tokio(&mut cmd);
         if self.clear_env {
             cmd.env_clear();
         }
@@ -487,6 +489,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
         cmd.current_dir(cwd);
     }
 
+    crate::daemon::apply_session_env_tokio(&mut cmd);
     if params.clear_env {
         cmd.env_clear();
     }
@@ -532,6 +535,7 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
             stdin: Arc::new(Mutex::new(child.stdin.take())),
             stdout: Arc::new(Mutex::new(child.stdout.take())),
             stderr: Arc::new(Mutex::new(child.stderr.take())),
+            write_progress: Arc::new(StdMutex::new(WriteProgress::default())),
             child,
         }),
     };
@@ -540,6 +544,11 @@ pub(crate) async fn start_outcome(params: Value) -> Result<(Value, u32), RpcErro
     // The registry now owns termination and reaping.  There are no await points
     // between insertion and disarming, so cancellation cannot strand the child.
     process_group.disarm();
+    persist::register(pid);
+    crate::daemon::daemon_log!(
+        "process.start: pid={pid} os_pid={child_pid} cmd={}",
+        params.cmd
+    );
 
     Ok((msgpack_map! { "pid" => pid }, pid))
 }
@@ -558,15 +567,22 @@ pub async fn write(params: Value) -> HandlerResult {
         /// Binary data to write
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+        /// Optional monotonic per-process write sequence for reconnect replay:
+        /// a write with `seq <= last_seq` was already applied before the
+        /// transport died and is acknowledged as a no-op, and one cancelled
+        /// part way continues after the bytes already written.
+        #[serde(default)]
+        seq: Option<u64>,
     }
 
     let params: Params = parse_params(params)?;
 
     let data = params.data;
+    let seq = params.seq.filter(|&seq| seq > 0);
 
-    let stdin = {
+    let (stdin, write_progress) = {
         let processes = registry().lock();
-        processes
+        let pipe = processes
             .get(&params.pid)
             .and_then(ManagedProcess::as_pipe)
             .ok_or_else(|| {
@@ -574,22 +590,64 @@ pub async fn write(params: Value) -> HandlerResult {
                     format!("Process not found: {}", params.pid),
                     "not_found",
                 )
-            })?
-            .stdin
-            .clone()
+            })?;
+        (pipe.stdin.clone(), pipe.write_progress.clone())
     };
 
     let mut stdin_guard = stdin.lock().await;
+    let mut written = 0;
+    if let Some(seq) = seq {
+        let progress = write_progress.lock().expect("write_progress lock");
+        if progress.last_seq >= seq {
+            return Ok(msgpack_map! {
+                "written" => data.len()
+            });
+        }
+        if let Some((partial_seq, partial_written)) = progress.partial {
+            if partial_seq != seq {
+                // Accepting it would make the replay of the interrupted
+                // write look already done and lose its remaining bytes.
+                return Err(RpcError::process_error_with_kind(
+                    format!(
+                        "Write {seq} arrived before the rest of interrupted write {partial_seq}"
+                    ),
+                    "write_out_of_order",
+                ));
+            }
+            written = partial_written.min(data.len());
+        }
+    }
     let Some(stdin) = stdin_guard.as_mut() else {
         return Err(RpcError::process_error_with_kind(
             format!("Process stdin is closed: {}", params.pid),
             "stdin_closed",
         ));
     };
-    stdin
-        .write_all(&data)
-        .await
-        .map_err(|e| RpcError::process_error(format!("Failed to write to stdin: {e}")))?;
+    // Record progress after every chunk the pipe accepts: the request can be
+    // cancelled at any await when the transport ends, and a replay must not
+    // write those bytes again.
+    while written < data.len() {
+        let n = stdin
+            .write(&data[written..])
+            .await
+            .map_err(|e| RpcError::process_error(format!("Failed to write to stdin: {e}")))?;
+        if n == 0 {
+            return Err(RpcError::process_error(
+                "Failed to write to stdin: write returned zero bytes",
+            ));
+        }
+        written += n;
+        if let Some(seq) = seq {
+            write_progress.lock().expect("write_progress lock").partial = Some((seq, written));
+        }
+    }
+    if let Some(seq) = seq {
+        let mut progress = write_progress.lock().expect("write_progress lock");
+        progress.partial = None;
+        if seq > progress.last_seq {
+            progress.last_seq = seq;
+        }
+    }
 
     Ok(msgpack_map! {
         "written" => data.len()
@@ -894,13 +952,20 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
     struct Params {
         pid: u32,
+        /// Optional write sequence of this EOF, ordered with `process.write`:
+        /// a replay after reconnect is a no-op, and so are replayed writes
+        /// with a lower sequence.
+        #[serde(default)]
+        seq: Option<u64>,
     }
 
     let params: Params = parse_params(params)?;
+    crate::daemon::daemon_log!("process.close_stdin: pid={}", params.pid);
+    let seq = params.seq.filter(|&seq| seq > 0);
 
-    let stdin = {
+    let (stdin, write_progress) = {
         let processes = registry().lock();
-        processes
+        let pipe = processes
             .get(&params.pid)
             .and_then(ManagedProcess::as_pipe)
             .ok_or_else(|| {
@@ -908,15 +973,21 @@ pub async fn close_stdin(params: Value) -> HandlerResult {
                     format!("Process not found: {}", params.pid),
                     "not_found",
                 )
-            })?
-            .stdin
-            .clone()
+            })?;
+        (pipe.stdin.clone(), pipe.write_progress.clone())
     };
 
     // Flush any buffered data before closing stdin, then drop to close the pipe.
     let mut stdin_guard = stdin.lock().await;
     if let Some(mut stdin) = stdin_guard.take() {
         let _ = stdin.flush().await;
+    }
+    if let Some(seq) = seq {
+        let mut progress = write_progress.lock().expect("write_progress lock");
+        if seq > progress.last_seq {
+            progress.last_seq = seq;
+            progress.partial = None;
+        }
     }
 
     Ok(Value::Boolean(true))
@@ -1016,6 +1087,12 @@ pub(super) async fn terminate_pipe_process(
         && wait_for_process_group_exit(os_pid, tokio::time::Instant::now() + MANAGED_CHILD_WAIT)
             .await
     {
+        // The direct child may already have exited while a TERM-ignoring
+        // descendant remains in its process group.  Cleanup must therefore
+        // escalate based on the group, not only on the direct child's wait.
+        crate::daemon::daemon_log!(
+            "pid={pid} survived signal {signal}; sending SIGKILL to its process group"
+        );
         require_process_group_signal(signal_process_group(os_pid, libc::SIGKILL), "send SIGKILL")?;
     }
     if reap.is_none() && escalate {
@@ -1049,6 +1126,33 @@ pub(super) async fn terminate_pipe_process(
     Ok(true)
 }
 
+/// Terminate PID and drop it without reporting its exit: no client holds a
+/// handle to it any more.  REASON is why the client deleted its handle, when
+/// it told us.
+pub(super) async fn discard_pipe_process(pid: u32, reason: Option<String>) {
+    let claim = registry()
+        .lock()
+        .get_mut(&pid)
+        .filter(|managed| managed.is_pipe())
+        .map(|managed| managed.claim_teardown(pid));
+    if let Some(claim) = claim {
+        claim.stop_push().await;
+    }
+    match reason {
+        Some(reason) => {
+            crate::daemon::daemon_log!("discarding pid={pid}: no client holds it; reason={reason}")
+        }
+        None => crate::daemon::daemon_log!("discarding pid={pid}: no client holds it"),
+    }
+    if let Err(error) = terminate_pipe_process(pid, Termination::Cleanup).await {
+        crate::daemon::daemon_log!("discarding pid={pid} failed: {}", error.message);
+    }
+    // Remove and reap in background if still alive so a failed discard never
+    // leaves an unreachable live entry pinning the daemon's idle timeout.
+    retire_pipe_process(pid).await;
+    persist::notify_idle_state_changed();
+}
+
 /// Kill an async process and reap its direct child.
 pub async fn kill(params: Value) -> HandlerResult {
     #[derive(Deserialize)]
@@ -1057,6 +1161,9 @@ pub async fn kill(params: Value) -> HandlerResult {
         /// Signal to send (default: SIGTERM)
         #[serde(default = "default_signal")]
         signal: SignalCode,
+        /// Why the client sends it; only logged.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     fn default_signal() -> SignalCode {
@@ -1065,6 +1172,12 @@ pub async fn kill(params: Value) -> HandlerResult {
 
     let params: Params = parse_params(params)?;
     let termination = Termination::forward(params.signal.resolve()?);
+    crate::daemon::daemon_log!(
+        "process.kill: pid={} signal={} reason={}",
+        params.pid,
+        termination.signal(),
+        params.reason.as_deref().unwrap_or("-")
+    );
     // Only SIGKILL takes the process over.  A surviving signal leaves the
     // output push in charge, so its failure has nothing to hand back.
     let claim = {
@@ -1083,16 +1196,47 @@ pub async fn kill(params: Value) -> HandlerResult {
             .is_teardown()
             .then(|| managed.claim_teardown(params.pid))
     };
+    // Once the claim is taken nothing else may stop or report this process,
+    // so finish in a task the transport's end cannot cancel.
+    let pid = params.pid;
+    tokio::spawn(async move { finish_kill(pid, termination, claim).await })
+        .await
+        .unwrap_or_else(|error| {
+            Err(RpcError::process_error(format!(
+                "Killing process {pid} failed: {error}"
+            )))
+        })
+}
+
+async fn finish_kill(
+    pid: u32,
+    termination: Termination,
+    claim: Option<super::TeardownClaim>,
+) -> HandlerResult {
     let teardown = match claim {
         Some(claim) => Some(claim.stop_push().await),
         None => None,
     };
-    match terminate_pipe_process(params.pid, termination).await {
+    match terminate_pipe_process(pid, termination).await {
         // SIGKILL removed the entry, so no push task can report this exit.
         // Only the caller that still owned the registry entry reports it.
         Ok(true) => {
             if let Some(teardown) = teardown {
-                send_exit_notification(params.pid, Some(teardown.exit_status())).await;
+                let status = teardown.exit_status();
+                // In persistent mode the exit goes through the output log, so
+                // unacked output is delivered before it and it is replayed on
+                // reconnect if this transport is dying.
+                if let Some(log) = persist::log_for(pid) {
+                    crate::daemon::daemon_log!(
+                        "process.exit: pid={} {}",
+                        pid,
+                        super::push::describe_exit(Some(status))
+                    );
+                    log.finish(Some(status));
+                    persist::wake_sender();
+                } else {
+                    send_exit_notification(pid, Some(status)).await;
+                }
             }
         }
         Ok(false) => {}
@@ -1112,6 +1256,9 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
     struct Params {
         pid: u32,
         signal: SignalCode,
+        /// Why the client sends it; only logged.
+        #[serde(default)]
+        reason: Option<String>,
     }
 
     let params: Params = parse_params(params)?;
@@ -1119,6 +1266,11 @@ pub async fn signal_pid(params: Value) -> HandlerResult {
         return Err(RpcError::invalid_params("PID must be greater than zero"));
     }
     let signal = params.signal.resolve()?;
+    crate::daemon::daemon_log!(
+        "process.signal: os_pid={} signal={signal} reason={}",
+        params.pid,
+        params.reason.as_deref().unwrap_or("-")
+    );
     signal_process(params.pid, signal)
         .map_err(|error| RpcError::process_error(format!("Failed to signal process: {error}")))?;
     Ok(Value::Boolean(true))

@@ -51,6 +51,9 @@ const ALL_METHODS: &[Method] = &[
     Method::ProcessResizePty,
     Method::ProcessKillPty,
     Method::ProcessClosePty,
+    Method::ProcessReattach,
+    Method::ProcessAck,
+    Method::DaemonShutdown,
     Method::SystemPing,
     Method::SystemInfo,
     Method::SystemStatvfs,
@@ -75,7 +78,7 @@ const NOTIFICATIONS: &[(&str, &str)] = &[
     ),
     (
         "process.exit",
-        "Final ~exit_code~ and terminating ~signal~ when a managed process exits.",
+        "Final ~exit_code~ and terminating ~signal~ when a managed process exits; a persistent server adds the ~seq~ of the last output before it.",
     ),
 ];
 
@@ -232,20 +235,38 @@ fn method_doc(method: &Method) -> Option<MethodDoc> {
         Method::ProcessWrite => MethodDoc {
             wire_name: "process.write",
             category: "Process",
-            params: &["pid", "data"],
+            params: &["pid", "data", "seq?"],
             description: "Write bytes to a managed process's stdin.",
         },
         Method::ProcessCloseStdin => MethodDoc {
             wire_name: "process.close_stdin",
             category: "Process",
-            params: &["pid"],
-            description: "Close a managed process's stdin (send EOF).",
+            params: &["pid", "seq?"],
+            description: "Close a managed process's stdin (send EOF), ordered with sequenced writes.",
         },
         Method::ProcessKill => MethodDoc {
             wire_name: "process.kill",
             category: "Process",
-            params: &["pid", "signal?"],
+            params: &["pid", "signal?", "reason?"],
             description: "Signal a managed process and reap its direct child.",
+        },
+        Method::ProcessReattach => MethodDoc {
+            wire_name: "process.reattach",
+            category: "Process",
+            params: &["processes?", "discarded?", "supersedes?"],
+            description: "Resume output of processes from an earlier connection and terminate superseded daemons (daemon only).",
+        },
+        Method::ProcessAck => MethodDoc {
+            wire_name: "process.ack",
+            category: "Process",
+            params: &["processes?"],
+            description: "Acknowledge received pipe output and exits so the daemon can release them (daemon only).",
+        },
+        Method::DaemonShutdown => MethodDoc {
+            wire_name: "daemon.shutdown",
+            category: "System",
+            params: &[],
+            description: "Terminate managed processes and stop the persistent daemon (daemon only).",
         },
         Method::ProcessSignal => MethodDoc {
             wire_name: "process.signal",

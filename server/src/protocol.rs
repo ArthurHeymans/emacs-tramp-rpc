@@ -41,6 +41,9 @@ pub enum Method {
     ProcessWrite,
     ProcessCloseStdin,
     ProcessKill,
+    ProcessReattach,
+    ProcessAck,
+    DaemonShutdown,
     ProcessSignal,
     ProcessStartPty,
     ProcessWritePty,
@@ -86,6 +89,9 @@ impl Method {
             "process.write" => Self::ProcessWrite,
             "process.close_stdin" => Self::ProcessCloseStdin,
             "process.kill" => Self::ProcessKill,
+            "process.reattach" => Self::ProcessReattach,
+            "process.ack" => Self::ProcessAck,
+            "daemon.shutdown" => Self::DaemonShutdown,
             "process.signal" => Self::ProcessSignal,
             "process.start_pty" => Self::ProcessStartPty,
             "process.write_pty" => Self::ProcessWritePty,
@@ -114,6 +120,9 @@ impl Method {
             self,
             Self::SystemPing
                 | Self::ProcessKill
+                | Self::ProcessReattach
+                | Self::ProcessAck
+                | Self::DaemonShutdown
                 | Self::ProcessSignal
                 | Self::ProcessCloseStdin
                 | Self::ProcessKillPty
@@ -283,6 +292,8 @@ impl Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostSendAction {
     StartOutputPush(u32),
+    ActivateReattached(u64),
+    RequestDaemonShutdown,
 }
 
 /// Result of dispatching one RPC request.
@@ -618,6 +629,10 @@ pub struct FileAttributes {
     /// Symlink target as raw bytes (if symlink)
     #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
     pub link_target: Option<Vec<u8>>,
+    /// Whether the server user may execute the file, per access(X_OK).
+    /// Only filled by `file.stat`; directory listings leave it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 impl FileAttributes {
@@ -684,6 +699,12 @@ impl FileAttributes {
             pairs.push((
                 Value::String("link_target".into()),
                 Value::Binary(link_target),
+            ));
+        }
+        if let Some(executable) = self.executable {
+            pairs.push((
+                Value::String("executable".into()),
+                Value::Boolean(executable),
             ));
         }
 

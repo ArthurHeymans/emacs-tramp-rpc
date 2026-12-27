@@ -273,6 +273,7 @@ pub(crate) fn file_attributes_from_metadata(
         inode: metadata.ino(),
         dev: metadata.dev(),
         link_target,
+        executable: None,
     }
 }
 
@@ -296,7 +297,11 @@ pub async fn get_file_attributes(path: PathBuf, lstat: bool) -> Result<FileAttri
             None
         };
 
-        Ok(file_attributes_from_metadata(&metadata, link_target))
+        let mut attrs = file_attributes_from_metadata(&metadata, link_target);
+        // access(2) follows symlinks and applies the kernel's own rules (root,
+        // supplementary groups, ACLs), so clients need no uid/gid/groups lookup.
+        attrs.executable = Some(nix::unistd::access(&path, nix::unistd::AccessFlags::X_OK).is_ok());
+        Ok(attrs)
     })
     .await
 }

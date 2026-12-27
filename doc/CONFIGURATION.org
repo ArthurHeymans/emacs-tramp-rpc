@@ -38,7 +38,51 @@ TRAMP-RPC works out of the box with no configuration. Common options:
 
 ;; Download timeout in seconds (default: 120)
 (setq tramp-rpc-deploy-download-timeout 60)
+
+;; Persist remote pipe processes across unexpected connection loss (default: nil)
+(setq tramp-rpc-persist-processes t)
 #+end_src
+
+** Persistent processes
+
+With ~tramp-rpc-persist-processes~ set, remote pipe processes (language
+servers, agents started with ~make-process~) survive a lost connection,
+for example after the laptop slept or the network changed.  Processes
+with a PTY, such as ~M-x compile~ by default, do not: they run in a
+separate SSH session outside the daemon.
+The server runs as a daemon on the remote host, one per Emacs session and
+host, reached through a small proxy that SSH starts:
+
+- Remote pipe processes keep running and the daemon buffers their output
+  (up to 16 MiB per process before applying ordinary pipe backpressure)
+  until Emacs confirms receipt via ~process.ack~.
+- Local process objects stay alive in a suspended state with their buffers,
+  filters, and sentinels untouched; queued stdin writes are replayed with
+  sequence-number deduplication after reattach.
+- tramp-rpc probes the host in the background (see
+  ~tramp-rpc-persist-reconnect-delays~) and reconnects once it answers
+  without a password prompt.
+- PTY processes do not persist across connection loss or takeover, explicit
+  disconnects (~tramp-cleanup-connection~, ~tramp-cleanup-all-connections~)
+  still terminate remote processes, and exiting Emacs shuts its daemons
+  down.
+- Each Emacs records its session ID in ~tramp-rpc-persist-session-directory~
+  (=~/.emacs.d/tramp-rpc-sessions/=) using a stable local host identifier,
+  and a new Emacs reclaims the ID of an exited Emacs to clean up daemons
+  left behind.  Idle daemons exit after ~tramp-rpc-persist-idle-timeout~
+  (one week by default), or ten minutes once no processes remain.
+- Daemon state and logs live in =~/.cache/emacs/tramp-rpc/daemons/= on the
+  remote host.
+
+** Remote PATH lookup
+
+By default ~tramp-own-remote-path~ runs the remote login shell to read
+~PATH~, like TRAMP's own methods.  Set
+~tramp-rpc-own-remote-path-from-server~ to non-nil to use the ~PATH~
+reported by ~system.info~ instead and skip that shell.  In persistent daemon
+mode this is the ~PATH~ inherited from the SSH session that started the
+daemon, so it misses entries that only login-shell startup files (e.g.
+=~/.profile= or =~/.bash_profile=) add.
 
 ** Customizing Nix Cross-Compiled Server Targets
 

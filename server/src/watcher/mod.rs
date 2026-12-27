@@ -15,7 +15,7 @@ use rmpv::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Mutex as StdMutex, Weak};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{self, Duration};
 
@@ -31,8 +31,10 @@ const WATCH_INPUT_CAPACITY: usize = 4096;
 /// rescan event, which tells the client to discard connection-local caches.
 const MAX_DEBOUNCE_EVENTS: usize = 8192;
 
-/// Global WatchManager instance, initialized in main().
-static WATCH_MANAGER: OnceLock<Arc<WatchManager>> = OnceLock::new();
+/// Global WatchManager instance.  In daemon mode this is replaced on each new
+/// connection so the debounce loop writes to the current client's socket.
+static WATCH_MANAGER: LazyLock<StdMutex<Option<Arc<WatchManager>>>> =
+    LazyLock::new(|| StdMutex::new(None));
 
 /// Whether the global watcher actually initialized.  `system.info.watcher`
 /// previously reported `RecommendedWatcher::kind()` even when `init` failed,
@@ -40,8 +42,11 @@ static WATCH_MANAGER: OnceLock<Arc<WatchManager>> = OnceLock::new();
 static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Get the global WatchManager, if initialized.
-pub fn get() -> Option<&'static Arc<WatchManager>> {
-    WATCH_MANAGER.get()
+pub fn get() -> Option<Arc<WatchManager>> {
+    WATCH_MANAGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Whether filesystem push notifications are actually running.
@@ -49,15 +54,19 @@ pub fn is_active() -> bool {
     WATCHER_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Initialize the global WatchManager. Called once from main().
+/// Set (or replace) the global WatchManager. In daemon mode this is called on
+/// each new connection so the debounce loop writes to the current socket.
+/// Dropping the previous manager stops its debounce loop via channel closure.
 pub fn init(manager: Arc<WatchManager>) {
-    let _ = WATCH_MANAGER.set(manager);
+    *WATCH_MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
     WATCHER_ACTIVE.store(true, Ordering::Relaxed);
 }
 
-/// Record that watcher initialization failed; client should treat caches as
-/// TTL-only without push invalidation.
+/// Clear the global WatchManager and mark watcher unavailable; client should
+/// treat caches as TTL-only without push invalidation.  Dropping any previous
+/// manager stops its debounce loop and releases its OS watcher descriptor.
 pub fn set_unavailable() {
+    *WATCH_MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     WATCHER_ACTIVE.store(false, Ordering::Relaxed);
 }
 
@@ -1729,7 +1738,6 @@ pub async fn handle_add(params: Value) -> HandlerResult {
 
     // Run tilde expansion, symlink probe, canonicalization, and any recursive
     // directory tree walk in a single blocking task off Tokio workers.
-    let manager = Arc::clone(manager);
     let rpc_path = params.path;
     let recursive = params.recursive;
     let requested_nofollow = params.nofollow;
@@ -1782,7 +1790,6 @@ pub async fn handle_remove(params: Value) -> HandlerResult {
 
     let manager = get().ok_or_else(|| RpcError::internal_error("File watcher not available"))?;
 
-    let manager = Arc::clone(manager);
     let rpc_path = params.path;
     let nofollow = params.nofollow;
     run_blocking("Watch remove", move || {
