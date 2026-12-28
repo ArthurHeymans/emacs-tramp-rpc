@@ -53,10 +53,8 @@
   ;; When loading this file by absolute path during development, make sure the
   ;; sibling modules required below are loaded from the same checkout rather
   ;; than from an installed package earlier in `load-path'.
-  (when-let* ((dir (file-name-directory (or load-file-name
-                                            (and (boundp 'byte-compile-current-file)
-                                                 byte-compile-current-file)
-                                            buffer-file-name))))
+  (when-let* ((file (or (macroexp-file-name) buffer-file-name))
+              (dir (file-name-directory file)))
     (add-to-list 'load-path dir)))
 
 ;; Autoload support - these forms are extracted to tramp-rpc-autoloads.el
