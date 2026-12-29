@@ -752,6 +752,112 @@ Returns the result or signals an error."
             (should (file-exists-p src)))))
     (tramp-rpc-mock-test--stop-server)))
 
+;; `tramp-rpc--call' is the transport boundary: route it to the local server
+;; and count, so the handlers and the server's `dir.list' run for real.
+(defmacro tramp-rpc-mock-test--with-counted-server (calls &rest body)
+  "Run BODY with RPCs sent to a local server, pushing methods onto CALLS."
+  (declare (indent 1) (debug (symbolp body)))
+  `(let ((tramp-cache-data (make-hash-table :test 'equal))
+         ,calls)
+     (tramp-rpc--clear-file-metadata-caches)
+     (unwind-protect
+         (progn
+           (tramp-rpc-mock-test--start-server)
+           (cl-letf (((symbol-function 'tramp-rpc--ensure-connection) #'ignore)
+                     ((symbol-function 'tramp-rpc--call)
+                      (lambda (_vec method params &optional _connection)
+                        (push method ,calls)
+                        (tramp-rpc-mock-test--rpc-call method params))))
+             ,@body))
+       (tramp-rpc-mock-test--stop-server)
+       (tramp-rpc--clear-file-metadata-caches))))
+
+(ert-deftest tramp-rpc-mock-test-server-directory-files-answers-type-predicates ()
+  "Type predicates on the entries of a plain listing need no further RPC.
+Treemacs expands a directory this way (issue #405)."
+  :tags '(:server)
+  (skip-unless (tramp-rpc-mock-test--find-server))
+  (tramp-rpc-mock-test--with-counted-server calls
+    (let* ((local (file-name-as-directory tramp-rpc-mock-test-temp-dir))
+           (remote (concat "/rpc:mockhost:" local))
+           (default-directory temporary-file-directory)
+           (probe (lambda (directory)
+                    (mapcar (lambda (file)
+                              (list (file-name-nondirectory file)
+                                    (file-directory-p file)
+                                    (file-symlink-p file)))
+                            (cl-remove-if
+                             (lambda (file)
+                               (member (file-name-nondirectory file) '("." "..")))
+                             (directory-files directory t nil 'nosort))))))
+      (make-directory (concat local "dir"))
+      (write-region "" nil (concat local ".hidden") nil 'silent)
+      (write-region "" nil (concat local "~root") nil 'silent)
+      (dolist (link '(("dir" . "to-dir") (".hidden" . "to-file")
+                      ("to-dir" . "to-link") ("missing" . "dangling")
+                      ("loop" . "loop")))
+        (make-symbolic-link (car link) (concat local (cdr link))))
+      (cl-flet ((sorted (entries) (sort entries :key #'car)))
+        (should (equal (sorted (funcall probe remote))
+                       (sorted (funcall probe local)))))
+      (should (equal calls '("dir.list")))
+      ;; Other spellings of the arguments share the listing.
+      (should (equal (directory-files (directory-file-name remote) nil "dir")
+                     (directory-files local nil "dir")))
+      ;; Native COUNT depends on the order on disk; this one is sorted first.
+      (should (equal (directory-files remote nil "dir" nil 1) '("dir")))
+      (should (equal calls '("dir.list"))))))
+
+(ert-deftest tramp-rpc-mock-test-server-directory-files-types-stay-fresh ()
+  "Listed entry types follow changes made or reported after the listing."
+  :tags '(:server)
+  (skip-unless (tramp-rpc-mock-test--find-server))
+  (tramp-rpc-mock-test--with-counted-server calls
+    (let* ((local (file-name-as-directory tramp-rpc-mock-test-temp-dir))
+           (remote (concat "/rpc:mockhost:" local "list/"))
+           (elsewhere (concat "/rpc:mockhost:" local "elsewhere"))
+           (default-directory temporary-file-directory))
+      (make-directory (concat local "list"))
+      (make-symbolic-link "../elsewhere" (concat local "list/link"))
+      (write-region "" nil (concat local "list/entry") nil 'silent)
+      (directory-files remote)
+      ;; Creating the link's target, outside the listed directory.
+      (make-directory elsewhere)
+      (should (file-directory-p (concat remote "link")))
+      (should (equal (file-symlink-p (concat remote "link")) "../elsewhere"))
+      ;; A change to an entry, as a watch reports it.
+      (directory-files remote)
+      (delete-file (concat local "list/entry"))
+      (make-symbolic-link "link" (concat local "list/entry"))
+      (tramp-rpc--invalidate-event-path (concat remote "entry"))
+      (should (file-directory-p (concat remote "entry")))
+      (should (equal (file-symlink-p (concat remote "entry")) "link"))
+      ;; A change nothing reported, with caching inhibited.
+      (directory-files remote)
+      (delete-file (concat local "list/entry"))
+      (make-directory (concat local "list/entry"))
+      (let ((remote-file-name-inhibit-cache t))
+        (should-not (file-symlink-p (concat remote "entry"))))
+      ;; A change reported while the listing is on its way.
+      (tramp-rpc-clear-all-caches)
+      (let ((call (symbol-function 'tramp-rpc--call)))
+        (cl-letf (((symbol-function 'tramp-rpc--call)
+                   (lambda (vec method &rest args)
+                     (prog1 (apply call vec method args)
+                       (when (equal method "dir.list")
+                         (delete-directory (concat local "list/entry"))
+                         (make-symbolic-link "gone" (concat local "list/entry"))
+                         (tramp-rpc--invalidate-event-path
+                          (concat remote "entry")))))))
+          (directory-files remote)))
+      (should-not (file-directory-p (concat remote "entry")))
+      (should (equal (file-symlink-p (concat remote "entry")) "gone"))
+      ;; The no-dot-files match always lists afresh; later calls see that.
+      (write-region "" nil (concat local "list/new") nil 'silent)
+      (should (member "new" (directory-files
+                             remote nil directory-files-no-dot-files-regexp)))
+      (should (member "new" (directory-files remote))))))
+
 (ert-deftest tramp-rpc-mock-test-server-directory-operations ()
   "Test directory operations via RPC."
   :tags '(:server)

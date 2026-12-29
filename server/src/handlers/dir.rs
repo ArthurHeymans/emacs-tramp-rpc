@@ -25,6 +25,10 @@ use super::file::map_io_error;
 
 /// Upper bound on one `dir.list` payload.
 const MAX_DIR_LISTING_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on the symlink targets added to one name listing.  Separate, so
+/// that they cannot make a listing fail; both together fit in one frame.
+const MAX_LINK_TARGET_BYTES: usize = 16 * 1024 * 1024;
+const LINK_TARGET_BUDGET_BYTES: usize = 16;
 const DIR_ENTRY_BUDGET_BYTES: usize = 256;
 const DIR_ENTRY_BUDGET_BYTES_NO_ATTRS: usize = 32;
 
@@ -75,6 +79,12 @@ fn file_type_from_rustix(ft: RustixFileType) -> FileType {
     }
 }
 
+fn read_link_at(dir_fd: BorrowedFd<'_>, name: &[u8]) -> Option<Vec<u8>> {
+    rustix::fs::readlinkat(dir_fd, name, Vec::new())
+        .ok()
+        .map(std::ffi::CString::into_bytes)
+}
+
 /// Get `FileAttributes` using `fstatat` relative to `dir_fd`, leaving `uname`/`gname`
 /// empty so the caller can batch-resolve each distinct uid/gid once per listing.
 fn get_file_attributes_at_raw(
@@ -95,9 +105,7 @@ fn get_file_attributes_at_raw(
         if name == b"." || name == b".." {
             None
         } else {
-            rustix::fs::readlinkat(dir_fd, name, Vec::new())
-                .ok()
-                .map(std::ffi::CString::into_bytes)
+            read_link_at(dir_fd, name)
         }
     } else {
         None
@@ -138,6 +146,10 @@ pub async fn list(params: Value) -> HandlerResult {
         /// Include hidden files (starting with .)
         #[serde(default = "default_true")]
         include_hidden: bool,
+        /// Without attributes, include the target of each symlink and mark
+        /// entries whose type a stat might contradict
+        #[serde(default)]
+        include_links: bool,
     }
 
     fn default_true() -> bool {
@@ -150,10 +162,17 @@ pub async fn list(params: Value) -> HandlerResult {
     let path_str = path.to_string_lossy().into_owned();
     let include_attrs = params.include_attrs;
     let include_hidden = params.include_hidden;
+    let link_budget = (params.include_links && !include_attrs).then_some(MAX_LINK_TARGET_BYTES);
 
     let results = super::run_blocking("Dir list", move || {
-        list_dir_sync(&path, include_attrs, include_hidden, MAX_DIR_LISTING_BYTES)
-            .map_err(|e| map_io_error(e, &path_str))
+        list_dir_sync(
+            &path,
+            include_attrs,
+            include_hidden,
+            link_budget,
+            MAX_DIR_LISTING_BYTES,
+        )
+        .map_err(|e| map_io_error(e, &path_str))
     })
     .await?;
 
@@ -162,10 +181,13 @@ pub async fn list(params: Value) -> HandlerResult {
 }
 
 /// Synchronous directory listing using one directory fd for both `readdir` and `fstatat`.
+/// With a `link_budget`, include symlink targets up to that many bytes and mark
+/// entries left `unresolved`.
 fn list_dir_sync(
     path: &Path,
     include_attrs: bool,
     include_hidden: bool,
+    link_budget: Option<usize>,
     budget_bytes: usize,
 ) -> Result<Vec<DirEntry>, std::io::Error> {
     let dir_handle = rustix::fs::open(
@@ -179,6 +201,12 @@ fn list_dir_sync(
     // permission; a readable 0400 directory must still list.  A duplicate
     // shares the open file description and needs no permission check.
     let stream_fd = rustix::io::fcntl_dupfd_cloexec(dir_fd, 0).map_err(std::io::Error::from)?;
+
+    let include_links = link_budget.is_some();
+    let mut link_budget = link_budget.unwrap_or(0);
+    // readdir reports entry types even where search permission is missing and
+    // every stat of an entry fails.
+    let searchable = !include_links || rustix::fs::statat(dir_fd, ".", AtFlags::empty()).is_ok();
 
     let mut results: Vec<DirEntry> = Vec::new();
     let mut budget_used: usize = 0;
@@ -216,7 +244,22 @@ fn list_dir_sync(
             file_type = file_type_from_rustix(RustixFileType::from_raw_mode(stat_buf.st_mode as _));
         }
 
-        // For completion paths (include_attrs=false), treat symlinks to
+        let is_symlink = file_type == FileType::Symlink;
+        let link_target = if include_links && is_symlink {
+            read_link_at(dir_fd, name_slice).filter(|target| {
+                let left = link_budget.checked_sub(target.len() + LINK_TARGET_BUDGET_BYTES);
+                link_budget = left.unwrap_or(link_budget);
+                left.is_some()
+            })
+        } else {
+            None
+        };
+        let unresolved = include_links
+            && (!searchable
+                || file_type == FileType::Unknown
+                || (is_symlink && link_target.is_none()));
+
+        // For name listings (include_attrs=false), treat symlinks to
         // directories as directories.
         if !include_attrs
             && file_type == FileType::Symlink
@@ -255,6 +298,8 @@ fn list_dir_sync(
             name: name_slice.to_vec(),
             file_type,
             attrs,
+            link_target,
+            unresolved,
         });
     }
 
@@ -271,6 +316,8 @@ fn list_dir_sync(
                     name: name.to_vec(),
                     file_type: FileType::Directory,
                     attrs,
+                    link_target: None,
+                    unresolved: !searchable,
                 });
             }
         }
@@ -422,16 +469,36 @@ mod tests {
             std::fs::write(tmp.path().join(format!("entry-{index}")), b"x").unwrap();
         }
 
-        let error = list_dir_sync(tmp.path(), false, true, 64)
+        let error = list_dir_sync(tmp.path(), false, true, None, 64)
             .expect_err("a tiny budget must stop the listing");
         assert!(
             error.to_string().contains("exceeds 64 bytes"),
             "unexpected error: {error}"
         );
 
-        let listed = list_dir_sync(tmp.path(), false, true, 64 * 1024)
+        let listed = list_dir_sync(tmp.path(), false, true, None, 64 * 1024)
             .expect("a normal budget lists the directory");
         assert!(listed.len() >= 8);
+    }
+
+    #[test]
+    fn link_targets_over_budget_are_left_out_of_the_listing() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::os::unix::fs::symlink("a".repeat(100), tmp.path().join("long")).unwrap();
+        std::os::unix::fs::symlink("b", tmp.path().join("short")).unwrap();
+
+        let entries: Vec<_> = list_dir_sync(tmp.path(), false, false, Some(64), 64 * 1024)
+            .expect("targets must not fail the listing")
+            .into_iter()
+            .map(|entry| (entry.name, entry.link_target, entry.unresolved))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (b"long".to_vec(), None, true),
+                (b"short".to_vec(), Some(b"b".to_vec()), false),
+            ]
+        );
     }
 
     #[test]
@@ -442,18 +509,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path().join("read-only");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("entry"), b"x").unwrap();
+        std::fs::create_dir(dir.join("entry")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o400)).unwrap();
 
-        let listed = list_dir_sync(&dir, false, false, 64 * 1024);
+        let listed = list_dir_sync(&dir, false, false, Some(1024), 64 * 1024);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let names: Vec<Vec<u8>> = listed
+        // A stat of the entry fails, so its type must not be relied on.
+        let entries: Vec<_> = listed
             .expect("list a readable directory")
             .into_iter()
-            .map(|entry| entry.name)
+            .map(|entry| (entry.name, entry.unresolved))
             .collect();
-        assert_eq!(names, vec![b"entry".to_vec()]);
+        assert_eq!(entries, vec![(b"entry".to_vec(), true)]);
     }
 
     async fn create_with_parents(path: &Path, mode: u32) -> HandlerResult {
