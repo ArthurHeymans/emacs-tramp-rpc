@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// Client/server contract revision, independent of release and framing versions.
 /// Bump together with `tramp-rpc-protocol-revision` for incompatible RPC changes.
-pub const PROTOCOL_REVISION: u64 = 5;
+pub const PROTOCOL_REVISION: u64 = 6;
 
 /// Default empty params (nil/null)
 fn default_params() -> Value {
@@ -722,6 +722,13 @@ pub struct DirEntry {
     pub file_type: FileType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attrs: Option<FileAttributes>,
+    /// Target of a symlink, when links were requested
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<Vec<u8>>,
+    /// Links were requested, but a stat of this entry may disagree with
+    /// `file_type` and `link_target`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
 }
 
 impl DirEntry {
@@ -736,6 +743,12 @@ impl DirEntry {
 
         if let Some(attrs) = self.attrs {
             pairs.push((Value::String("attrs".into()), attrs.into_value()));
+        }
+        if let Some(target) = self.link_target {
+            pairs.push((Value::String("link_target".into()), Value::Binary(target)));
+        }
+        if self.unresolved {
+            pairs.push((Value::String("unresolved".into()), Value::Boolean(true)));
         }
 
         Value::Map(pairs)

@@ -565,6 +565,32 @@ ELOOP, and ENOTDIR errors to nil (the file effectively doesn't exist for stat)."
                  nil)
              (signal (car err) (cdr err)))))))))
 
+(defun tramp-rpc--listed-entry (vec localname &optional lstat)
+  "Return the cached directory listing entry for LOCALNAME on VEC, or nil.
+The `link_target' of this `dir.list' entry is set exactly for
+symlinks, and its `type' is \"directory\" exactly when LOCALNAME is a
+directory after following symlinks.
+Return nil if a `file.stat' result, following unless LSTAT, is cached."
+  (unless (eq remote-file-name-inhibit-cache t)
+    (let* ((stat-key (tramp-rpc--file-stat-cache-key vec localname lstat))
+           (path (tramp-rpc--file-cache-key-path (car stat-key)))
+           (route (tramp-rpc--file-cache-key-route (car stat-key)))
+           (directory (file-name-directory path)))
+      (when-let* (((eq (tramp-rpc--cache-lookup
+                        tramp-rpc--file-stat-cache stat-key vec)
+                       'not-cached))
+                  (listing (tramp-rpc--cache-get
+                            tramp-rpc--directory-listing-cache
+                            (if route (cons route directory) directory) vec))
+                  (entry (gethash (file-name-nondirectory path)
+                                  (tramp-rpc-directory-listing-entries listing)))
+                  ;; Any change since may have affected a symlink's target.
+                  ((or lstat
+                       (not (alist-get 'link_target entry))
+                       (eql (tramp-rpc-directory-listing-generation listing)
+                            tramp-rpc--invalidation-count))))
+        entry))))
+
 (defun tramp-rpc--file-exists-cache-lookup (filename &optional vec)
   "Return cached `file-exists-p' value for FILENAME on VEC, or `not-cached'.
 FILENAME is expanded before lookup while preserving proxy hops.  Full cache
@@ -667,8 +693,8 @@ FILENAME is the file name being handled."
   "Like `file-symlink-p' for TRAMP-RPC files.
 FILENAME is the file name being handled."
   (with-parsed-tramp-file-name (expand-file-name filename) nil
-    (when-let* ((stat (tramp-rpc--call-file-stat v localname t))
-                ((equal (alist-get 'type stat) "symlink"))
+    (when-let* ((stat (or (tramp-rpc--listed-entry v localname t)
+                          (tramp-rpc--call-file-stat v localname t)))
                 (result (tramp-rpc--decode-string
                          (alist-get 'link_target stat))))
       ;; Quote a symlink target which looks remote.
@@ -1079,7 +1105,8 @@ FILENAME is the file name being handled."
    (with-parsed-tramp-file-name (tramp-rpc--expand-preserving-hops filename) nil
      (with-tramp-file-property
          v localname (tramp-rpc--file-property-key v localname "file-directory-p")
-       (let ((stat (tramp-rpc--call-file-stat v localname)))
+       (let ((stat (or (tramp-rpc--listed-entry v localname)
+                       (tramp-rpc--call-file-stat v localname))))
          (and stat (equal (alist-get 'type stat) "directory")))))))
 
 (defmacro tramp-rpc--with-set-file-attributes-rpc (filename &rest body)
@@ -1347,6 +1374,39 @@ FILE is the file name being handled."
     (setq entries (seq-take entries count)))
   entries)
 
+(defun tramp-rpc--directory-names (vec localname)
+  "Return a fresh list of the names in directory LOCALNAME on VEC.
+The listing is cached together with the types of its entries, which spares
+callers examining each entry a round trip per file."
+  (let* ((key (car (tramp-rpc--file-stat-cache-key vec localname nil)))
+         (listing (and (not (eq remote-file-name-inhibit-cache t))
+                       (tramp-rpc--cache-get
+                        tramp-rpc--directory-listing-cache key vec))))
+    (unless listing
+      ;; Connecting clears caches, which must not count as a change below.
+      (tramp-rpc--ensure-connection vec)
+      (let* ((generation tramp-rpc--invalidation-count)
+             (entries (make-hash-table :test 'equal))
+             (names (mapcar
+                     (lambda (entry)
+                       (let ((name (tramp-rpc--decode-filename entry)))
+                         (unless (alist-get 'unresolved entry)
+                           (puthash name entry entries))
+                         name))
+                     (tramp-rpc--call vec "dir.list"
+                                      (append (tramp-rpc--encode-path localname)
+                                              '((include_attrs . :msgpack-false)
+                                                (include_hidden . t)
+                                                (include_links . t)))))))
+        (setq listing (tramp-rpc--make-directory-listing
+                       :names names :entries entries :generation generation))
+        ;; Even with caching inhibited, replace what later calls would see.
+        ;; An invalidation during the call may have been for this directory.
+        (if (eql generation tramp-rpc--invalidation-count)
+            (tramp-rpc--cache-put tramp-rpc--directory-listing-cache key listing)
+          (remhash key tramp-rpc--directory-listing-cache))))
+    (copy-sequence (tramp-rpc-directory-listing-names listing))))
+
 (defun tramp-rpc-handle-directory-files (directory &optional full match nosort count)
   "Like `directory-files' for TRAMP-RPC files.
 
@@ -1369,21 +1429,13 @@ COUNT limits the number of returned entries."
       (let ((remote-file-name-inhibit-cache
              (or (equal match directory-files-no-dot-files-regexp)
                  remote-file-name-inhibit-cache)))
-        (setq result
-              (with-tramp-file-property
-                  v localname
-                  (tramp-rpc--file-property-key v localname "directory-files")
-                (mapcar #'tramp-rpc--decode-filename
-                        (tramp-rpc--call v "dir.list"
-                                         (append (tramp-rpc--encode-path localname)
-                                                 '((include_attrs . :msgpack-false)
-                                                   (include_hidden . t)))))))))
+        (setq result (tramp-rpc--directory-names v localname))))
     (when match
       (setq result (cl-remove-if-not
                     (lambda (name) (string-match-p match name))
                     result)))
     (unless nosort
-      (setq result (sort (copy-sequence result) #'string<)))
+      (setq result (sort result #'string<)))
     (setq result (tramp-rpc--apply-directory-count result count))
     (if full
         (mapcar (lambda (name) (concat directory name)) result)

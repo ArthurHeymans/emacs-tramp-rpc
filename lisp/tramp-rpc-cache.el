@@ -101,6 +101,26 @@ Keys are expanded filenames, values are (TIMESTAMP . TRUENAME).")
 Keys are (EXPANDED-FILENAME . LSTAT), values are (TIMESTAMP . STAT).
 STAT may be nil, which records a missing file.")
 
+(cl-defstruct (tramp-rpc-directory-listing
+               (:constructor tramp-rpc--make-directory-listing)
+               (:copier nil))
+  "A plain directory listing and what it tells about its entries.
+NAMES lists the entries in server order.  ENTRIES maps a name to its
+`dir.list' entry when that settles the type of the file.  GENERATION is the
+`tramp-rpc--invalidation-count' from before the listing was requested."
+  names entries generation)
+
+(defvar tramp-rpc--directory-listing-cache (make-hash-table :test 'equal)
+  "Cache for `directory-files' results.
+Keys are expanded directory names with a trailing slash, values are
+\(TIMESTAMP . LISTING), LISTING being a `tramp-rpc-directory-listing'.
+One item per directory keeps a large directory from evicting its own
+entries, and any change to an entry drops its directory's listing.")
+
+(defvar tramp-rpc--invalidation-count 0
+  "Number of path and connection invalidations so far.
+Tells whether anything was invalidated since a listing was requested.")
+
 (defvar tramp-rpc--in-cache-invalidation nil
   "Non-nil while TRAMP-RPC is flushing TRAMP properties.
 Prevents re-entrancy with `:after' advice on `tramp-flush-*'.")
@@ -323,6 +343,7 @@ Includes both hop-preserving and hop-stripped forms when FILENAME has hops."
   "Invalidate cache entries for FILENAME.
 When NO-TRAMP-FLUSH (or `tramp-rpc--in-cache-invalidation') is non-nil, skip
 calling `tramp-flush-*' (used when already reacting to a TRAMP cache flush)."
+  (cl-incf tramp-rpc--invalidation-count)
   ;; Derived caches are keyed by connection.  A mutation on one remote must
   ;; not evict state for every other remote.
   (let* ((tramp-default-proxies-alist
@@ -343,6 +364,7 @@ calling `tramp-flush-*' (used when already reacting to a TRAMP cache flush)."
                     (let ((key (if route-tag (cons route-tag candidate) candidate)))
                       (remhash key tramp-rpc--file-exists-cache)
                       (remhash key tramp-rpc--file-truename-cache)
+                      (remhash key tramp-rpc--directory-listing-cache)
                       (remhash (cons key nil) tramp-rpc--file-stat-cache)
                       (remhash (cons key t) tramp-rpc--file-stat-cache)))
                   (flush-tramp-properties (candidate)
@@ -451,6 +473,7 @@ NO-TRAMP-FLUSH is as for `tramp-rpc--invalidate-cache-for-subtree'."
                           (tramp-rpc--file-cache-key-path (car key)))))))
           (drop-key-prefix tramp-rpc--file-exists-cache)
           (drop-key-prefix tramp-rpc--file-truename-cache)
+          (drop-key-prefix tramp-rpc--directory-listing-cache)
           (drop-stat-prefix))))))
 
 (defun tramp-rpc-clear-file-exists-cache ()
@@ -464,15 +487,17 @@ NO-TRAMP-FLUSH is as for `tramp-rpc--invalidate-cache-for-subtree'."
   (clrhash tramp-rpc--file-truename-cache))
 
 (defun tramp-rpc-clear-file-stat-cache ()
-  "Clear the file.stat cache."
+  "Clear the file.stat cache and the listings that stand in for it."
   (interactive)
-  (clrhash tramp-rpc--file-stat-cache))
+  (clrhash tramp-rpc--file-stat-cache)
+  (clrhash tramp-rpc--directory-listing-cache))
 
 (defun tramp-rpc--clear-file-metadata-caches ()
   "Clear cached file metadata for every connection."
   (clrhash tramp-rpc--file-exists-cache)
   (clrhash tramp-rpc--file-truename-cache)
   (clrhash tramp-rpc--file-stat-cache)
+  (clrhash tramp-rpc--directory-listing-cache)
   (run-hook-with-args 'tramp-rpc-cache-invalidate-functions nil))
 
 (defun tramp-rpc-clear-all-caches ()
@@ -526,6 +551,7 @@ When NO-TRAMP-FLUSH (or `tramp-rpc--in-cache-invalidation') is non-nil, skip
 calling `tramp-flush-directory-properties'.
 When ALL-ROUTES is non-nil, match any cached proxy route (hidden or explicit)
 for VEC's endpoint."
+  (cl-incf tramp-rpc--invalidation-count)
   (let ((tramp-rpc--cache-invalidation-all-routes all-routes))
     (run-hook-with-args 'tramp-rpc-cache-invalidate-functions vec))
   (unless (or no-tramp-flush tramp-rpc--in-cache-invalidation)
@@ -533,6 +559,7 @@ for VEC's endpoint."
       (tramp-flush-directory-properties vec "/")))
   (when (or (> (hash-table-count tramp-rpc--file-exists-cache) 0)
             (> (hash-table-count tramp-rpc--file-truename-cache) 0)
+            (> (hash-table-count tramp-rpc--directory-listing-cache) 0)
             (> (hash-table-count tramp-rpc--file-stat-cache) 0))
     (let ((prefixes (tramp-rpc--connection-prefixes vec))
           (route-tag (unless all-routes (tramp-rpc--vec-route-tag vec)))
@@ -554,7 +581,8 @@ for VEC's endpoint."
                                 (cl-some (lambda (prefix) (string-prefix-p prefix path))
                                          prefixes)))))))
         (dolist (cache (list tramp-rpc--file-exists-cache
-                             tramp-rpc--file-truename-cache))
+                             tramp-rpc--file-truename-cache
+                             tramp-rpc--directory-listing-cache))
           (tramp-rpc--hash-remove-if
            (lambda (key _value) (matches-key-p key)) cache))
         (tramp-rpc--hash-remove-if

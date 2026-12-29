@@ -113,8 +113,13 @@ fn method_doc(method: &Method) -> Option<MethodDoc> {
         Method::DirList => MethodDoc {
             wire_name: "dir.list",
             category: "Directory",
-            params: &["path", "include_attrs?", "include_hidden?"],
-            description: "List directory entries, optionally with full attributes.",
+            params: &[
+                "path",
+                "include_attrs?",
+                "include_hidden?",
+                "include_links?",
+            ],
+            description: "List directory entries, optionally with full attributes or, more cheaply, symlink targets.",
         },
         Method::DirCreate => MethodDoc {
             wire_name: "dir.create",

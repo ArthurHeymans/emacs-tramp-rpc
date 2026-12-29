@@ -1665,6 +1665,30 @@ This exercises copy-then-delete for cross-remote renames."
       (should (member "file1.txt" txt-files))
       (should (member "file2.txt" txt-files)))))
 
+(ert-deftest tramp-rpc-test07-directory-files-answers-type-predicates ()
+  "Entry types come with the listing, even one that opens the connection."
+  (skip-unless (tramp-rpc-test-enabled))
+  (tramp-rpc-test--with-temp-dir dir
+    (make-directory (concat dir "/subdir"))
+    (make-symbolic-link "subdir" (concat dir "/link"))
+    (cl-flet ((probe ()
+                (mapcar (lambda (file)
+                          (list (file-directory-p file) (file-symlink-p file)))
+                        (directory-files dir t "\\`[^.]"))))
+      (should (equal (tramp-rpc-test--with-call-count 1 (probe))
+                     '((t "subdir") (t nil))))
+      (tramp-cleanup-connection (tramp-dissect-file-name dir) t t)
+      (let ((lists 0) (stats 0))
+        (cl-letf* ((call (symbol-function 'tramp-rpc--call))
+                   ((symbol-function 'tramp-rpc--call)
+                    (lambda (vec method &rest args)
+                      (pcase method
+                        ("dir.list" (cl-incf lists))
+                        ("file.stat" (cl-incf stats)))
+                      (apply call vec method args))))
+          (should (equal (probe) '((t "subdir") (t nil)))))
+        (should (equal (list lists stats) '(1 0)))))))
+
 (ert-deftest tramp-rpc-test07-directory-files-count ()
   "Directory COUNT accepts natural numbers and rejects other values."
   (skip-unless (tramp-rpc-test-enabled))
