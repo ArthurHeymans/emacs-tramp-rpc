@@ -398,17 +398,7 @@ The batch RPC supplies the same effective environment as `process-file'."
       (add-git "diff" "--stat" "--no-color")
 
       ;; Untracked files
-      (add-git "ls-files" "--others" "--exclude-standard" "--directory" "--no-empty-directory")
       (add-git "status" "-z" "--porcelain" "--untracked-files=all" "--")
-
-      ;; File-list sections are inserted lazily when expanding collapsed
-      ;; Magit status sections.  Prefetch their common commands so TAB can be
-      ;; served from the same batched snapshot.
-      (add-git "ls-files" "-z" "--full-name")
-      (add-git "ls-files" "-z" "--full-name" "--cached")
-      (add-git "ls-files" "-z" "--full-name" "--others" "--ignored" "--exclude-standard")
-      (add-git "ls-files" "-z" "--full-name" "-t")
-      (add-git "ls-files" "-z" "--full-name" "-v")
 
       ;; Tags
       (add-git "describe" "--tags" "--exact-match" "HEAD")

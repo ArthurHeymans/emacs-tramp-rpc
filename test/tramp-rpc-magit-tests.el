@@ -392,6 +392,20 @@
        cache)
       (message "MAGIT-PREFETCH checked %d actual Git commands" checked))))
 
+(ert-deftest tramp-rpc-magit-test-prefetch-skips-ignored-directories ()
+  "The status snapshot must not list the contents of ignored directories."
+  (tramp-rpc-magit-test--with-repo
+    (tramp-rpc-magit-test--init)
+    (tramp-rpc-magit-test--write ".gitignore" "ignored/\n")
+    (tramp-rpc-magit-test--commit "initial")
+    (make-directory (expand-file-name "ignored" default-directory))
+    (tramp-rpc-magit-test--write "ignored/nested.txt" "ignored\n")
+    (tramp-rpc-magit-test--status t)
+    (maphash (lambda (key entry)
+               (ert-info ((format "Prefetched argv: %s" key))
+                 (should-not (string-match-p "nested\\.txt" (cdr entry)))))
+             (tramp-rpc-magit--get-process-cache))))
+
 (ert-deftest tramp-rpc-magit-test-hunk-stage-with-stdin ()
   "Use Magit's patch-via-stdin path, not just whole-file Git add/reset."
   (tramp-rpc-magit-test--with-repo
@@ -481,19 +495,32 @@
   (tramp-rpc-magit-test--with-repo
     (tramp-rpc-magit-test--rich-fixture)
     (tramp-rpc-magit-test--status t t)
+    ;; Without a snapshot entry, the bypass checks below would prove nothing.
+    (should (tramp-rpc-magit--cached-git-stdout
+             (tramp-rpc-magit--get-process-cache) "diff" "--stat" "--no-color"))
     (let ((tramp-rpc-magit--allow-process-cache t)
           (process-file-side-effects nil))
-      (let ((process-environment
-             (cons (concat "GIT_INDEX_FILE="
-                           (file-local-name (expand-file-name "alternate-index")))
-                   process-environment)))
-        (should (zerop (process-file "git" nil nil nil "read-tree" "--empty")))
-        (let ((row (tramp-rpc-magit-test--measure
-                    "alternate-index"
-                    (lambda () (magit-git-string "ls-files" "-z" "--full-name")))))
-          (should-not (plist-get row :result))
-          (should (= (plist-get row :hits) 0))
-          (should (= (plist-get row :process-run) 1))))
+      ;; Keep the index out of the watched worktree, where creating it would
+      ;; drop the snapshot and turn the bypass into an ordinary miss.
+      (let* ((index-directory
+              (make-temp-file (concat (file-remote-p default-directory)
+                                      "/tmp/tramp-rpc-magit-index-")
+                              t))
+             (process-environment
+              (cons (concat "GIT_INDEX_FILE="
+                            (file-local-name
+                             (expand-file-name "index" index-directory)))
+                    process-environment)))
+        (unwind-protect
+            (progn
+              (should (zerop (process-file "git" nil nil nil "read-tree" "--empty")))
+              (let ((row (tramp-rpc-magit-test--measure
+                          "alternate-index"
+                          (lambda () (magit-git-string "diff" "--stat" "--no-color")))))
+                (should-not (plist-get row :result))
+                (should (= (plist-get row :hits) 0))
+                (should (= (plist-get row :process-run) 1))))
+          (delete-directory index-directory t)))
       (dolist (prefix '(("-c" "diff.noprefix=true") ("--glob-pathspecs")
                         ("-C" ".")))
         (let ((args (append prefix '("diff" "--stat" "--no-color"))))
